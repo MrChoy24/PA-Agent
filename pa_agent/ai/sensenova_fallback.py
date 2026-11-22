@@ -22,9 +22,19 @@ _LISTING_TTL_S = 30 * 60
 _COOLDOWN_S = 5 * 60
 #: 输出被 max_tokens 截断的候选冷却更久：同样的输入必然再次截断，重试毫无意义。
 _TRUNCATED_COOLDOWN_S = 10 * 60
-_MAX_CANDIDATES = 6
+#: 一轮里最多试几个候选。**这个值必须覆盖整条可用清单**：
+#: 2026-11-22 实测 kilo 车道的 isFree 清单扣掉 _EXCLUDED_KILO 之后有 11 条，
+#: 而这里原来是 6 —— 于是排在第 7~11 位的候选（含中文占比最高、最快的
+#: particle-1）永远轮不到，等于白名单写了一半。实测这 11 条里只有
+#: ling-3.2-flash 恒 429，也就是 6 个名额里真正能打的只有 5 个。
+_MAX_CANDIDATES = 11
 _DEFAULT_TIMEOUT_S = 120.0
-_DEFAULT_MAX_TOKENS = 8192
+#: 输出预算。**16384 是下限，不是随便调大的值**：免费池里带隐藏推理的路由
+#: 把思考与正文写在同一个额度里，8192 会让「思考还没写完就被截断」，
+#: 于是 finish_reason=length、正文为空，该候选整轮作废。
+#: 各路由实测：flint-v1.0 / nemotron-lightning / lfm-3-1.7b / ernie-5.5
+#: 在 8192 下都会 truncate，16384 下只有 lfm-3-1.7b 仍偶发截断。
+_DEFAULT_MAX_TOKENS = 16384
 #: 记住「这份提示词装不进免费候选的输出预算」多久（进程内）。实测一次截断
 #: 要等 60~140 秒，而同一进程里紧接着的第二阶段用的是同等体量的提示词，必然
 #: 再撞一次同一个上限——记住这段时间就能直接跳过，不必再空等一轮。
@@ -39,49 +49,73 @@ _HEARTBEAT_S = 5.0
 #: exactly this and nothing else.
 NEUTRAL_PROGRESS_TEXT = "正在正常分析，请稍等。"
 
-# 用真实的 PA lite 第二阶段提示词实测（2026-10-29，XAUUSD 5m、100 根K线），
-# 思考开启，每条路由都用它能接受的最小思考预算。
+# 用真实的 PA lite 第二阶段提示词实测，思考开启，每条路由都用它能接受的最小思考预算。
 #
-# 排序规则（用户 2026-10-29 指定，两次调整后的最终版）：
+# 排序规则（用户 2026-10-29 指定）：
 # **思考过程是中文的优先**，同一档内推理字数越多的越优先。
 #
 # 为什么按语言排序：实测证明思考语言是模型自带的属性，改提示词没用——
 # 在系统提示里显式要求「思考必须用简体中文」后，super-vl 仍是 0% 中文、
-# lightning 15%、openrouter 29%，而 beam-free 97%、north-mini-code 93% 本来就写中文。
+# lightning 15%、openrouter 29%，而 beam-free 97% 本来就写中文。
 # 所以只能按模型挑，不能靠提示词纠正。不思考的路由没有中文可言，一律垫底。
 #
-# 每条后面的注释是：中文占比、实测隐藏推理字数、该模式下的延迟。
+# 2026-11-22 全表重测：免费池的成员变了（cohere/north-mini-code 已下架），
+# 且单次采样方差极大（beam-free 三次分别 0.02 / 0.27 / 0.31），
+# 所以下列数值是**同一提示词各跑 3 次取均值**，不是单次读数。
+#
+# 每条后面的注释是：中文占比均值（3 次采样）、隐藏推理字数、延迟。
 _REASONING_CJK_SHARE_KILO: dict[str, float] = {
-    "reflection/beam-free": 0.967,
-    "cohere/north-mini-code:free": 0.933,
-    "recursive/flint-v1.0:free": 0.460,
-    "openrouter/free": 0.287,
-    "nvidia/nemotron-3.5-lightning:free": 0.146,
-    "nvidia/nemotron-3.5-super-vl:free": 0.000,
+    "particle-ai/particle-1:free": 0.392,
+    "nvidia/nemotron-3.5-super-vl:free": 0.231,
+    "reflection/beam-free": 0.200,
+    "recursive/flint-v1.0:free": 0.168,
+    "openrouter/free": 0.022,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": 0.006,
+    "nvidia/nemotron-3.5-lightning:free": 0.003,
+    "baidu/ernie-5.5-flash-preview:free": 0.003,
     # 不产生隐藏推理：没有中文可谈，排最后
     "stealth/glyph-cluster": -1.0,
 }
 
+#: 首选的轮换顺序，按上面的中文占比降序（测试会强制校验这个偏序）。
+#:
+#: 2026-11-22 重排的三个要点：
+#:   1. particle-1 升到第一：中文占比最高（0.392）、响应最快（2.4 秒）、
+#:      三次采样零截断——三项全优，之前它排在第 8 位之外，永远轮不到。
+#:   2. beam-free 曾因单次测到 0.967 被奉为首选，重测均值只有 0.200；
+#:      它的价值现在体现在「快」（4.2 秒）而不是语言，降到第三。
+#:   3. 删掉 cohere/north-mini-code:free：已从网关 isFree 清单下架。
+#:      留着它只会让每次分析先撞一个必然 404 的路由。
 _PREFERRED_KILO = (
-    # 2026-11-09 复核：以下模型仍在网关 isFree 清单内，且都有实测的中文思考占比。
-    "cohere/north-mini-code:free",                       # 中文 93%  1843 字  14.6 秒
-    "openrouter/free",                                   # 中文 29%  1803 字  18.8 秒
-    "nvidia/nemotron-3.5-lightning:free",                # 中文 15%  1732 字  11.3 秒
-    "nvidia/nemotron-3.5-super-vl:free",                 # 中文  0%  1528 字   6.5 秒
-    "stealth/glyph-cluster",                             # 无推理     0 字  36.5 秒
+    "particle-ai/particle-1:free",                       # 中文 39%   483 字   2.4 秒
+    "nvidia/nemotron-3.5-super-vl:free",                 # 中文 23%   538 字   6.8 秒
+    "reflection/beam-free",                              # 中文 20%   793 字   4.2 秒
+    "recursive/flint-v1.0:free",                         # 中文 17%  3344 字  30.1 秒
+    "openrouter/free",                                   # 中文  2%  1061 字  10.4 秒
+    "nvidia/nemotron-3-ultra-550b-a55b:free",            # 中文  1%  1029 字  21.8 秒
+    "nvidia/nemotron-3.5-lightning:free",                # 中文  0%  3208 字   7.7 秒
+    "baidu/ernie-5.5-flash-preview:free",                # 中文  0%  2309 字   5.5 秒
+    "stealth/glyph-cluster",                             # 无推理  1332 字  26.5 秒
 )
 
 #: 同一份 lite 第二阶段提示词下，各路由的实测隐藏推理字数（最近一次实测）。
 #: 排序的次键：同一语言档内字数多的优先。注意单次采样波动很大
 #: （north-mini-code 曾测到 12 378 字，复测只有 1 843 字），所以只作次键。
+#:
+#: 这张表还决定谁是「能推理的路由」——`_THINKING_CAPABLE_KILO` 从它派生，
+#: 所以**一个路由只要实测出过隐藏推理就必须列在这里**，否则它会被当成
+#: 不推理的路由排到队尾，与它实测的中文思考占比自相矛盾。
 _REASONING_CHARS_KILO: dict[str, int] = {
-    "recursive/flint-v1.0:free": 9131,
-    "cohere/north-mini-code:free": 1843,
-    "openrouter/free": 1803,
-    "nvidia/nemotron-3.5-lightning:free": 1732,
-    "nvidia/nemotron-3.5-super-vl:free": 1528,
-    "reflection/beam-free": 269,
+    "recursive/flint-v1.0:free": 3344,
+    "nvidia/nemotron-3.5-lightning:free": 3208,
+    "baidu/ernie-5.5-flash-preview:free": 2309,
+    "openrouter/free": 1061,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": 1029,
+    "reflection/beam-free": 793,
+    "nvidia/nemotron-3.5-super-vl:free": 538,
+    "particle-ai/particle-1:free": 483,
     "dots-studio/dots-3-note-preview:free": 8903,
+    # 不产生隐藏推理：排在所有能推理的路由之后
     "stealth/glyph-cluster": 0,
 }
 #: 实测确实会产生隐藏推理的路由（由上面的字数表派生，不手工维护）。
@@ -97,22 +131,29 @@ _THINKING_CAPABLE_KILO = frozenset(
 #                                       reasoning chars, 89.3 s
 #   nemotron-3-nano-omni-30b-a3b-...    leaves order_type and decision.reasoning
 #                                       empty under every control shape
+#   inclusionai/ling-3.2-flash:free      每次调用都 HTTP 429（免费额度按地区封）
+#   liquid/lfm-3-1.7b:free               返回 200 但正文为空，思考也没有
 _EXCLUDED_KILO = frozenset({
     "kilo-auto/free",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "liquid/lfm-2.5-2.6b:free",
     "xingchen-agi/xing4.0-29b-a4b:free",
     "inclusionai/ling-3.1-flash",
+    "inclusionai/ling-3.2-flash:free",
+    "liquid/lfm-3-1.7b:free",
 })
 
 # Working but currently degrading upstream: pushed behind everything else rather
 # than dropped, since both failures were the provider, not the thinking control.
 #   poolside/laguna-xs-2.1:free          HTTP 429 (rate limited) on every shape
-#   nvidia/nemotron-3-ultra-...          HTTP 502 "Upstream error from Nvidia"
 #   dots-studio/dots-3-note-preview:free 本轮在 8192 输出预算下截断，语言未测
+#
+# 2026-11-22 移出 `nvidia/nemotron-3-ultra-550b-a55b:free`：它此前的 502 是
+# 上游一时故障，本轮 3 次采样全部正常返回（0 次截断）。它现在排在
+# `_PREFERRED_KILO` 第 5 位——留在 unstable 里会让同一条路由既「优先」又
+# 「垫底」，语义自相矛盾。
 _UNSTABLE_KILO = frozenset({
     "poolside/laguna-xs-2.1:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "dots-studio/dots-3-note-preview:free",
 })
 
@@ -748,10 +789,17 @@ def call_free_candidate(
         )
 
     finish_reason = _choice_finish_reason(payload)
-    if finish_reason == "length":
-        # 输出被 max_tokens 截断：同一个候选在同样的输入长度下必然再次截断，
-        # 重试只会白烧一轮超时预算（实测每次约 60s），直接冷却 10 分钟。
+    if finish_reason in ("length", "content_filter"):
+        # length：输出被 max_tokens 截断，同一候选在同样的输入长度下必然再次
+        # 截断；content_filter：被服务商的内容审核拦断，原样重试大概率再被拦
+        # 一次（还白烧一轮超时预算）。两者都按「不可重试」处理：冷却该候选，
+        # 并抛带 truncated 字样的错误，让 _retryable_call_error() 直接跳过它。
         mark_cooldown(candidate, seconds=_TRUNCATED_COOLDOWN_S)
+        if finish_reason == "content_filter":
+            raise RuntimeError(
+                f"{candidate.provider}/{candidate.model}: truncated "
+                "(finish_reason=content_filter)"
+            )
         raise RuntimeError(
             f"{candidate.provider}/{candidate.model}: truncated (finish_reason=length)"
         )

@@ -282,6 +282,17 @@ class OKXTrader:
             return f"OKX HTTP {status_code}"
         return "OKX 未知错误"
 
+    @staticmethod
+    def _explicitly_rejected(error_text: str) -> bool:
+        """错误文本是否来自交易所的**明确拒绝**（而不是状态未知）。
+
+        ``_error_text()`` 只在拿到 OKX 的 JSON 且 code != 0 时以
+        "OKX 错误 <code>" 开头 —— 那说明交易所已经处理并拒绝，单子没下
+        出去；网络超时走 ``unreachable_hint()``，以 "OKX 请求失败:" 开头，
+        此时状态未知，重发可能重复下单。
+        """
+        return str(error_text or "").strip().startswith("OKX 错误")
+
     def _signed_headers(self, method: str, request_path: str, body: str = "") -> dict[str, str]:
         """Build OKX V5 auth headers for one request."""
         # ISO-8601 UTC 毫秒精度，例：2020-12-08T09:08:57.715Z
@@ -639,6 +650,12 @@ class OKXTrader:
         per_contract = _per_contract(rules)
         if per_contract <= 0 or base_qty <= 0:
             return 0.0
+        # 调用方给的数量几乎都是「持仓张数 × ctVal」反算出来的，带 1e-17 级
+        # 浮点尾巴（1.17 * 0.1 = 0.11699999999999999）。不先规整就会少算
+        # 一份 step，止盈两腿合计永远差 0.01 张（2026-11-23 模拟盘实测）。
+        # 数量最多 8 位小数，足够覆盖任何交易所的 lotSz。
+        if isinstance(base_qty, float):
+            base_qty = round(base_qty, 8)
         # 必须用 Decimal：0.3 / 0.1 在二进制浮点下是 2.9999999999999996，
         # 直接除完取整会少算一份 —— 止损就会漏保护一部分仓位。
         amount = to_decimal(base_qty)
@@ -967,6 +984,68 @@ class OKXTrader:
 
     # ── 下单 / 撤单 / 平仓 / 查询 ─────────────────────────────────────────────
 
+    # ── 母单附带保护单（attachAlgoOrds，A 方案） ────────────────────────────
+    #
+    # 2026-11-19：把止损/止盈随母单一并提交，成交瞬间由交易所侧激活。
+    # 这样「成交 → 有保护」之间没有窗口，不必等本进程下一轮轮询发现成交
+    # 再去挂单（实测那段延迟 20~120 秒，网络抖动时能到几分钟）。
+    # 模拟盘实测限制：只支持 futures 的 limit / market 母单；计划委托
+    # （ordType=trigger）会被 51000 拒掉，突破单仍走成交后补挂。
+
+    def _build_attach_orders(
+        self,
+        *,
+        contracts: float,
+        tick: float,
+        rules: dict[str, Any],
+        legs: Any,
+    ) -> list[dict[str, str]]:
+        """把保护单计划换算成 attachAlgoOrds —— **只附带止损**。
+
+        2026-11-20 起不再附带止盈，原因是账户能力而不是接口限制：本账户是
+        OKX 带单账户（lead trader），一次附带多条 TP 必被
+        `51078 You can't set multiple TPs as a lead trader` 拒，整笔 attach
+        随之降级、母单要重新提交一次（线上 22:33:38 实测）。止损单条是允许
+        的，所以保留它——止损才是「成交瞬间就必须在场」的那一条。
+
+        规则：
+        * 止损只能一笔，且不支持 closeFraction —— 省略 sz 时默认等于母单 sz，
+          正好覆盖「一次开仓一个仓」的全量语义。
+        * 止盈腿一律留给成交后的 ``place_protections()`` 补挂（那条链路有
+          价位 + 张数幂等，不会叠单）。
+        * ``contracts`` / ``rules`` 保留形参：调用方与测试仍在用，且将来若
+          换到非带单账户要恢复止盈时不必再改签名。
+        """
+        stop = 0.0
+        tps: list[tuple[float, float]] = []
+        for item in legs or ():
+            try:
+                kind, trigger, qty = item
+            except (TypeError, ValueError):
+                continue
+            price = to_float(trigger, 0.0)
+            if price <= 0:
+                continue
+            if kind == PROTECT_STOP_LOSS:
+                if stop <= 0:
+                    stop = price
+                continue
+            if kind in (PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2):
+                tps.append((price, to_float(qty, 0.0)))
+        out: list[dict[str, str]] = []
+        if stop > 0:
+            sl_px = floor_to_precision(stop, tick) if tick > 0 else stop
+            if sl_px > 0:
+                out.append({"slTriggerPx": format_decimal(sl_px), "slOrdPx": "-1"})
+        if tps:
+            # 带单账户不允许一次附带多条 TP；这里只留痕，止盈交给成交后补挂。
+            logger.info(
+                "OKX attach 只附带止损：计划中的 %d 条止盈改由成交后补挂"
+                "（带单账户不支持 attach 多 TP）",
+                len(tps),
+            )
+        return out
+
     def place_order(
         self,
         inst_id: str,
@@ -983,6 +1062,7 @@ class OKXTrader:
         reduce_only: bool = False,
         margin_usdt: float | None = None,
         trigger_price: float | None = None,
+        attach_legs: list[tuple[str, float, float]] | None = None,
     ) -> TradeResult:
         """下现货或合约单，按 ``quantity`` / ``notional_usdt`` / ``margin_usdt`` 定量。
 
@@ -999,6 +1079,9 @@ class OKXTrader:
         * 合约 ``tdMode`` 是 ``isolated`` / ``cross``；现货固定 ``cash``。
         * ``posSide`` 只在 ``long_short_mode`` 传（net 模式传了报 51010）。
         * 合约下单前先 ``set_leverage()``，失败只 warning 不阻断。
+        * ``attach_legs``（= ``[(kind, 触发价, 基础币数量)]``）只在 futures 的
+          limit / market 母单上生效：止损止盈随母单提交、成交瞬间由交易所激活；
+          交易所拒掉 attach 时会去掉它重发一次，绝不让下单本身失败。
         """
         mkt = normalize_market_type(
             market_type if market_type is not None else self._market_type
@@ -1079,6 +1162,7 @@ class OKXTrader:
             params["reduceOnly"] = True
 
         intended_qty: float = 0.0     # 基础币数量（对外展示）
+        attach_sent = 0               # 实际随母单提交的保护单条数（0 = 未附带）
         sz_value: str = ""            # 实际写入 sz 的值（现货=基础币，合约=张数）
         order_price = 0.0
 
@@ -1194,6 +1278,19 @@ class OKXTrader:
             elif reduce_only:
                 params["reduceOnly"] = True
 
+            # A 方案：止损/止盈随母单一起提交，成交瞬间由交易所激活。
+            # 只对 limit / market 生效（计划委托会被 51000 拒，模拟盘实测）。
+            if attach_legs and type_l in ("limit", "market"):
+                attach_payload = self._build_attach_orders(
+                    contracts=contracts,
+                    tick=tick,
+                    rules=rules,
+                    legs=attach_legs,
+                )
+                if attach_payload:
+                    params["attachAlgoOrds"] = attach_payload
+                    attach_sent = len(attach_payload)
+
             lev_res = self.set_leverage(inst, lev)
             if not lev_res.ok:
                 logger.warning(
@@ -1207,6 +1304,37 @@ class OKXTrader:
         is_trigger = type_l == "trigger"
         endpoint = _ALGO_ORDER_PATH if is_trigger else _ORDER_PATH
         payload, err = self._request("POST", endpoint, body=params, signed=True)
+        # attach 被拒不能连累下单本身：交易所**明确拒绝**时去掉 attachAlgoOrds
+        # 重发一次。payload is None（超时，状态未知）绝不重试 —— 可能已经下出去了。
+        if params.get("attachAlgoOrds"):
+            _rejected = False
+            _detail = ""
+            if payload is not None:
+                _code = str(payload.get("code", "") or "")
+                _rows = payload.get("data") or [{}]
+                _first_row = _rows[0] if _rows and isinstance(_rows[0], dict) else {}
+                _scode = str(_first_row.get("sCode", "") or "")
+                if _code != "0" or _scode not in ("", "0"):
+                    _rejected = True
+                    _smsg = str(_first_row.get("sMsg") or payload.get("msg") or "")[:120]
+                    _detail = "code=%s sCode=%s %s" % (_code or "-", _scode or "-", _smsg)
+            elif self._explicitly_rejected(err):
+                # OKX 的「明确拒绝」是 code != 0：_request() 这时返回
+                # payload=None + "OKX 错误 <code>" 文案，可以断定单子没
+                # 下出去。网络超时（"OKX 请求失败:"）状态未知，不在此列。
+                _rejected = True
+                _detail = str(err)[:160]
+            if _rejected:
+                logger.warning(
+                    "OKX %s %s 附带保护单被拒（%s），"
+                    "去掉 attachAlgoOrds 重试一次（下单本身不放弃）",
+                    inst,
+                    side_l,
+                    _detail,
+                )
+                params.pop("attachAlgoOrds", None)
+                attach_sent = 0
+                payload, err = self._request("POST", endpoint, body=params, signed=True)
         if payload is None:
             return TradeResult(
                 ok=False,
@@ -1328,7 +1456,7 @@ class OKXTrader:
                 + (f"，{lev}x {mode}" if is_futures else "")
                 + "）"
             ),
-            raw=dict(payload),
+            raw=dict(payload, attach_sent=attach_sent),
             market_type=mkt,
             leverage=lev if is_futures else 1,
             margin_usdt=margin_actual,
@@ -1634,11 +1762,56 @@ class OKXTrader:
         for _kind, _price, _qty, _problem in plans:
             if _kind in (PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2):
                 leg = to_float(_qty, 0.0)
-                tp_total_qty += leg
+                # 用 Decimal 累加：0.0585 + 0.0585 在 float 下是
+                # 0.11699999999999999，再除以 0.1 会被判成 1.16 张，
+                # 差量补偿就永远触发不了（2026-11-23 模拟盘实测）。
+                tp_total_qty = float(
+                    Decimal(str(tp_total_qty)) + Decimal(str(leg))
+                )
                 tp_leg_contracts[_kind] = self._contracts_for(leg, rules)
 
         def _too_small(contracts: float) -> bool:
             return contracts <= 0 or (min_sz > 0 and contracts < min_sz)
+
+        # 各条止盈腿按 lotSz 向下取整会各丢一点，合计小于本仓（2026-11-22 实测：
+        # 1.17 张 → TP1 0.58 + TP2 0.58 = 1.16，剩 0.01 张既没止盈也没止损管理）。
+        # 差量补给**最后一条可用的止盈腿**：两腿都在就补 TP2；决策没给 TP2 价、
+        # 只剩 TP1 时补 TP1 —— 否则那条腿只挂半仓，后半仓落到交易所后没有止盈。
+        # 前面的腿保持「按比例向下取整」，价格与分批节奏不变。
+        # 只算「真能挂出去」的腿：plans 里带 problem 的那条（典型是决策没给
+        # TP2 价）不在这里吃差量，否则补上去的量会跟着那条腿一起消失。
+        tp_leg_order = [
+            k
+            for k, _price, _qty, _problem in plans
+            if k in (PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2)
+            and not _problem
+            and k in tp_leg_contracts
+        ]
+        if tp_leg_order and tp_total_qty > 0:
+            total_contracts = self._contracts_for(tp_total_qty, rules)
+            last_kind = tp_leg_order[-1]
+            covered = float(
+                sum(
+                    (Decimal(str(tp_leg_contracts[k])) for k in tp_leg_order[:-1]),
+                    Decimal("0"),
+                )
+            )
+            # 必须走 Decimal：float 相减会留下 0.5699999999999998 这种尾巴，
+            # 直接当 sz 发出去会被交易所判成非法数量。
+            remainder = float(
+                Decimal(str(total_contracts)) - Decimal(str(covered))
+            )
+            planned_last = tp_leg_contracts[last_kind]
+            if remainder > 0 and not _too_small(remainder) and remainder != planned_last:
+                tp_leg_contracts[last_kind] = remainder
+                logger.info(
+                    "%s 止盈腿取整后合计不足本仓（%s 张），已把差额补给 %s：%s 张 / 本仓 %s 张",
+                    inst,
+                    format_decimal(total_contracts),
+                    last_kind,
+                    format_decimal(remainder),
+                    format_decimal(total_contracts),
+                )
 
         # 任何一段不达标 → 整个止盈合并成一条，挂在 TP1 的价位上（先落袋为安），
         # 数量为两段之和。合并后仍不达标的话，后面按 minSz 逐条报错。
@@ -1696,7 +1869,15 @@ class OKXTrader:
             # 张数换算要放在幂等判断之前：止盈的「在场」判定除了价位还要看量，
             # 加仓后旧单张数不足时必须重建（2026-11-17 模拟盘实测：持仓 0.2 张、
             # 止盈只覆盖 0.1 张）。
-            contracts = self._contracts_for(leg_qty, rules)
+            # 止盈腿用上面按「总量 − 已取整前半段」算好的张数；合并模式按整仓重算。
+            planned_contracts = tp_leg_contracts.get(kind)
+            if merge_tp and kind == merge_into:
+                planned_contracts = None
+            contracts = (
+                planned_contracts
+                if planned_contracts is not None
+                else self._contracts_for(leg_qty, rules)
+            )
 
             # 幂等：止损已经有一条全平单、或止盈在这个价位已经挂过，就跳过，
             # 免得重启后重复补挂把止盈叠成双份（实测会多平一倍仓位）。

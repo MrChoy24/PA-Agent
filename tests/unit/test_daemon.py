@@ -657,6 +657,14 @@ def test_daemon_package_does_not_import_pyqt6() -> None:
         import pa_agent.daemon.runner  # noqa: F401
     finally:
         builtins.__import__ = real_import
+        # 必须把原模块对象放回去：pop 之后再 import 会在 sys.modules 里留下
+        # **另一份** pa_agent.daemon.* 对象。别的测试文件在模块级 import 过
+        # 这些模块（例如 test_daemon_heartbeat 的 hb），它们持有的旧引用与
+        # sys.modules 里的新对象不再是同一个，monkeypatch 打在旧对象上就
+        # 完全失效（2026-11-20 实测：单独跑绿、跟本文件同跑就红）。
+        for key in [k for k in sys.modules if k.startswith("pa_agent.daemon")]:
+            sys.modules.pop(key, None)
+        sys.modules.update(saved)
     assert hits == []
 
 

@@ -85,10 +85,12 @@ RUN mkdir -p /app/config /app/logs /app/trade_records /app/records/pending \
     && chown -R paagent:paagent /app
 
 # ── 健康检查 ─────────────────────────────────────────────────────────────────
-# --health-check 会真的拉一次行情，所以 interval 放宽到 5 分钟，避免打爆交易所限频。
+# 2026-11-20 起 --health-check 只读心跳文件 + 核 pid，不发任何外网请求：
+# 以前它会真的拉一次行情，代理一抖容器就翻 unhealthy（噪声把真故障淹掉）。
+# 心跳每 30 秒写一次、超过 180 秒才判过期，所以 60 秒 interval 足够灵敏。
 # 用 setpriv 降权执行：否则健康检查以 root 跑，会把 logs/ 里的日志文件
 # 变成 root 属主，反而让主进程（10001）写不进去。
-HEALTHCHECK --interval=5m --timeout=60s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=60s --timeout=20s --start-period=120s --retries=3 \
     CMD setpriv --reuid="${PA_AGENT_UID}" --regid="${PA_AGENT_GID}" --init-groups \
         python -m pa_agent.daemon --health-check || exit 1
 

@@ -53,6 +53,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -94,6 +95,22 @@ from pa_agent.trading.common import (
 )
 from pa_agent.trading.okx_trader import OKXTrader, to_okx_swap_inst_id
 from pa_agent.util import filelock
+
+
+def _log_tail_digest(path: Path, size: int) -> bytes:
+    """取日志尾部 4KB 的短指纹，给 _last_pending_trigger 的缓存当键用。
+
+    (mtime_ns, size) 在 Windows 上分辨不出「同一毫秒内重写成同样长度」的改动，
+    只靠它会把上一轮的结果当成本轮内容返回。尾部指纹能识别追加与改写，
+    代价是每次调用多读 4KB；读失败时返回空 bytes（视为内容已变，宁可重扫）。
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - 4096))
+            return hashlib.blake2b(handle.read(), digest_size=8).digest()
+    except OSError:
+        return b""
+
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +174,42 @@ _SELL_WORDS: frozenset[str] = frozenset(
 # 2026-11-17 04:10 事故就是查单失败被当成已成交，把上一笔多单的止盈挂到了旧仓上，
 # 5 秒后旧仓被那两条止盈打掉，还给钉钉发了「已成交」回报。3 次 ≈ 6 分钟，够一次抖动恢复。
 _RESUME_UNKNOWN_LIMIT = 3
+_RESUME_MAX_PENDING = 5
+
+# C 方案（2026-11-19）：最近 15 分钟内还有「挂出未成交 / 成交未补挂」的单子时，
+# 守护进程把补偿检查从 120 秒收紧到 5 秒。窗口只覆盖「刚挂出去」这段时间，
+# 陈旧的单子仍按常规频率查，免得为了一笔几小时前的挂单一直高频打接口。
+_PENDING_WATCH_WINDOW_S = 900.0
+# 陈旧待办结案（2026-11-20 告警降噪）：一条 pending 记录「成交一直确认不了、
+# 账户里又没有对应持仓」超过这个小时数就落 expired 终态，不再每 120 秒重查
+# 交易所、也不再每轮重推一条钉钉。2026-11-19 线上实测：11-17 05:34 的旧单
+# 从 13:50 一直吵到 22:37（3 条告警）。仍在 live 的挂单走「尚未成交，继续
+# 等待」分支，不会因为年龄被结案。0 = 关闭结案（永远观察）。
+# env: PA_AGENT_PENDING_TTL_HOURS
+_PENDING_STALE_TTL_H = 48.0
+#: 已确认成交、但连续这么多轮都看不到对应持仓（被止损/止盈/手工平掉）→ 结案。
+#: 6 轮 ≈ 12 分钟（常规 120 秒档），足够扛住交易所持仓接口的短暂滞后。
+_RESUME_FLAT_LIMIT = 6
+
+def _pending_ttl_hours() -> float:
+    """陈旧待办结案阈值（小时）：env 覆盖，非法值/负数回落默认值。"""
+    raw = str(os.environ.get("PA_AGENT_PENDING_TTL_HOURS", "") or "").strip()
+    if not raw:
+        return _PENDING_STALE_TTL_H
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "PA_AGENT_PENDING_TTL_HOURS=%r 不是数字，用默认 %.0f 小时",
+            raw,
+            _PENDING_STALE_TTL_H,
+        )
+        return _PENDING_STALE_TTL_H
+    if value < 0:
+        logger.warning("PA_AGENT_PENDING_TTL_HOURS=%r 为负数，用默认值" % raw)
+        return _PENDING_STALE_TTL_H
+    return value
+
 #: 触发单（计划委托）拿不到持仓开仓时间时，退一步用「持仓均价 vs 触发价」
 #: 判断这个仓是不是本单开的：相差在这个百分比内才认。太松会把同方向的旧仓
 #: 认成本单成交（2026-11-17 事故），太紧会让真成交的仓永远对不上。
@@ -386,6 +439,15 @@ class AutoTrader:
         )
         self.max_price_deviation_pct: float = max(0.0, deviation)
 
+        # ── 同向未成交挂单去重（撤旧挂新） ──
+        # 2026-11-21 实测：19:05 与 19:34 两轮分析各挂一笔 buy long 限价单
+        # （1635.08 / 1632.63，价差 0.15%，各 200 USDT），合计名义 400 USDT
+        # = 单笔上限的 2 倍。只要行情跌到 1635 附近，两笔会接连成交，仓位
+        # 直接翻倍 —— Gate 链原来只有「同向持仓拦截」，没有「同向挂单去重」。
+        # True = 下单前把同向未成交的旧挂单撤掉（撤不掉就放弃本次开仓）。
+        self.dedupe_pending_orders: bool = bool(
+            opts.get("dedupe_pending_orders", True)
+        )
         # ── 开仓后立刻挂保护单（止损 / TP1 / TP2） ──
         # True = 开仓成交后马上把这三个价提交给交易所（条件单），
         # 这样本程序崩了、容器重启、服务器断连都不影响止盈止损生效。
@@ -418,12 +480,22 @@ class AutoTrader:
         #: order_id → 连续「查不到成交状态」次数。与失败计数分开：查不到不是
         #: 挂单失败，不该吃掉重试预算，也更不能被当成「已成交」。
         self._resume_unknown_counts: dict[str, int] = {}
+        #: order_id → 连续「已成交但查不到持仓」轮数。用来给「仓早就平掉、
+        #: 流水还挂着」的陈旧记录结案（连续 _RESUME_FLAT_LIMIT 轮才落终态，
+        #: 避免交易所持仓接口短暂滞后时误判）。
+        self._resume_flat_counts: dict[str, int] = {}
         #: 进程内下单互斥锁。instance_lock 只防「两个进程」同时下单，
         #: 挡不住同一进程里 GUI 线程与守护线程各调一次 evaluate ——
         #: 「查当日次数 → 下单 → 写流水」不是原子的，两次并发评估会各自
         #: 认为「还没到上限」，真金白银地多下一单。这里用非阻塞锁：
         #: 抢不到就立刻返回 busy，绝不排队（排队会把下单推迟到行情变了之后）。
         self._order_lock = threading.RLock()
+        # 待补挂记录的扫描缓存：(mtime_ns, size) -> 结果。C 方案把补偿检查
+        # 提到 5 秒一轮，每轮都对几千行 JSONL 全量解析太浪费；文件没变就直接
+        # 复用上次结果（追加一行会改 size/mtime，缓存自动失效）。
+        self._pending_scan_cache: (
+            tuple[tuple[int, int, bytes], list[dict[str, Any]]] | None
+        ) = None
         self._testnet: bool = bool(opts.get("testnet", False))
         self._demo: bool = bool(opts.get("demo", False))
         self._timeout_s: float = to_float(opts.get("timeout_s"), 10.0)
@@ -726,6 +798,37 @@ class AutoTrader:
         return bool(_SYMBOL_RE.match(neutral or ""))
 
     def resume_pending_trigger(self) -> tuple[bool, str]:
+        """遍历所有未结案的委托，逐笔补挂保护单。
+
+        每轮重新判定：上一轮留下的「裸奔告警」不能无条件沿用，否则仓位
+        已经平掉、或者保护单已在别的路径补齐之后，守护进程还会每 120 秒
+        推一次同样的告警（2026-11-17 审计 P1-4）。返回签名保持
+        (handled, message)，已有调用方不需要改。
+        """
+        try:
+            pendings = self._pending_triggers()
+            self.last_resume_failure = None
+            if not pendings:
+                # 没有待办了：把按订单累积的计数一并清掉，避免内存里
+                # 长期留着一堆早已结案的 order_id。
+                self._resume_unknown_counts.clear()
+                self._resume_fail_counts.clear()
+                self._resume_flat_counts.clear()
+                return False, ""
+            handled_any = False
+            messages: list[str] = []
+            for pending in pendings[:_RESUME_MAX_PENDING]:
+                handled, message = self._resume_one_pending(pending)
+                if handled:
+                    handled_any = True
+                if message:
+                    messages.append(message)
+            return handled_any, "；".join(messages)
+        except Exception as exc:  # noqa: BLE001 — 补偿逻辑绝不能影响主循环
+            logger.warning("AutoTrader 补挂保护单失败: %s", exc)
+            return False, ""
+
+    def _resume_one_pending(self, pending: dict[str, Any]) -> tuple[bool, str]:
         """检查上一条「突破单计划委托」是否已触发，触发则补挂保护单。
 
         背景：计划委托挂上去时还没有持仓，当时的保护单价位已经写进
@@ -734,21 +837,11 @@ class AutoTrader:
         本程序可能在那一刻正忙着分析别的、或者已经重启——
         这个函数就是那个补偿点：由调用方每轮轮询调用一次。
 
-        返回 `(handled, message)`：`handled=False` 表示「没有待补挂的事」。
-        绝不抛异常，也不撤单、不平仓。
+        返回 `(handled, message)`：`handled=False` 表示「这笔没有补挂成功」。
+        绝不抛异常，也不撤单、不平仓。单笔逻辑，由 resume_pending_trigger()
+        遍历所有未结案委托后逐笔调用。
         """
         try:
-            pending = self._last_pending_trigger()
-            # 每轮重新判定：上一轮留下的「裸奔告警」不能无条件沿用。
-            # 否则仓位已经平掉、或者保护单已在别的路径补齐之后，守护进程
-            # 还会每 120 秒推一次同样的告警（2026-11-17 审计 P1-4）。
-            self.last_resume_failure = None
-            if not pending:
-                # 没有待办了：把按订单累积的计数一并清掉，避免内存里
-                # 长期留着一堆早已结案的 order_id。
-                self._resume_unknown_counts.clear()
-                self._resume_fail_counts.clear()
-                return False, ""
             neutral = self._neutral_symbol(pending.get("symbol", ""))
             if not neutral:
                 return False, ""
@@ -926,6 +1019,42 @@ class AutoTrader:
                         order_side,
                         other_side,
                     )
+                # 成交已确认、却连续多轮看不到对应持仓 = 这个仓已经平掉
+                # （止损/止盈/手工），保护单没有意义；再查下去只是每轮白打
+                # 交易所。落终态，别让一笔早已平掉的仓位永远留在待办里。
+                if fill_confirmed:
+                    flat = self._resume_flat_counts.get(order_key, 0) + 1
+                    self._resume_flat_counts[order_key] = flat
+                    if flat >= _RESUME_FLAT_LIMIT:
+                        self._resume_flat_counts.pop(order_key, None)
+                        self._resume_unknown_counts.pop(order_key, None)
+                        self._mark_trigger_resumed(pending, "position-closed")
+                        logger.info(
+                            "自动交易：%s 委托 %s 已成交但连续 %d 轮无持仓，"
+                            "保护单不再需要，结案",
+                            venue_symbol,
+                            pending.get("order_id", ""),
+                            flat,
+                        )
+                    return False, ""
+                # 成交状态一直确认不了、记录又放得太久 = 陈旧待办
+                # （2026-11-19：11-17 05:34 的旧单成交未确认，每 120 秒重查
+                # 一次交易所、每次重试都推一条钉钉，一直吵到 22:37 才结案）。
+                # 超过 TTL 落 expired 终态，不再重试。
+                age_h = self._pending_age_hours(pending)
+                ttl_h = _pending_ttl_hours()
+                if ttl_h > 0 and age_h >= ttl_h:
+                    self._resume_fail_counts.pop(order_key, None)
+                    self._resume_unknown_counts.pop(order_key, None)
+                    self._mark_trigger_resumed(pending, "expired")
+                    logger.warning(
+                        "自动交易：%s 委托 %s 已搁置 %.1f 小时仍无法确认成交、"
+                        "账户也没有对应持仓，结案不再重试",
+                        venue_symbol,
+                        pending.get("order_id", ""),
+                        age_h,
+                    )
+                    return False, ""
                 # 还没成交（或者已经手动平掉）→ 什么都不做
                 return False, ""
 
@@ -1087,6 +1216,7 @@ class AutoTrader:
                 return False, ""
             # 全部腿都在场 → 记一次成功，清掉失败计数与待报警状态
             self._resume_fail_counts.pop(order_key, None)
+            self._resume_flat_counts.pop(order_key, None)
             self.last_resume_failure = None
             self._mark_trigger_resumed(
                 pending,
@@ -1237,6 +1367,14 @@ class AutoTrader:
         except (TypeError, ValueError):
             return 0.0
 
+    @classmethod
+    def _pending_age_hours(cls, pending: Mapping[str, Any]) -> float:
+        """这条 pending 记录写下多久了（小时）；时间读不出来按 0 处理。"""
+        ts = cls._record_timestamp(pending.get("ts"))
+        if ts <= 0:
+            return 0.0
+        return max(0.0, datetime.now(timezone.utc).timestamp() - ts) / 3600.0
+
     def _pending_order_fill(
         self, client: Any, venue_symbol: str, order_id: str
     ) -> dict[str, Any] | None:
@@ -1273,28 +1411,36 @@ class AutoTrader:
             "known": bool(state) or fill_sz > 0,
         }
 
-    def _last_pending_trigger(self) -> dict[str, Any] | None:
-        """读 JSONL 里最后一条 `pending_trigger=True` 且还没补挂过的记录。
+    def _pending_triggers(self) -> list[dict[str, Any]]:
+        """所有「已挂出但还没补挂完」的委托记录，新的在前。
 
-        补挂完成后会追加一条 ``kind="trigger-resumed"`` 的记录，带上原来那个
-        ``order_id``。所以判断「已补挂」不能只看最新一行，而是：
-        找到最新的 pending 记录 → 再看这个 ``order_id`` 有没有对应的 resumed 记录。
+        2026-11-19 线上事故：旧实现（只返回最新一条 pending）在
+        11-19 01:03 那笔触发单补挂完成后，把 11-18 22:06 挂出的另一笔
+        限价单永久忽略了 —— 它 12:01 成交后仓位一直裸奔。同一账户里
+        可能同时挂着多笔尚未成交的委托，补偿链路必须逐笔结案。
         """
         try:
             path = Path(os.path.abspath(self.log_path))
             if not path.exists():
-                return None
+                return []
+            file_stat = path.stat()
+            # 缓存键带尾部指纹：Windows mtime 只有毫秒分辨率，
+            # 同长同 mtime 的改写会被旧缓存吞掉（测试实测）。
+            cache_key = (
+                file_stat.st_mtime_ns,
+                file_stat.st_size,
+                _log_tail_digest(path, file_stat.st_size),
+            )
+            cached = self._pending_scan_cache
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
-            return None
-        pending: dict[str, Any] | None = None
-        resumed_ids: set[str] = set()
-        # 扫描窗口：补偿链路每次最多追加两三行（pending / trigger-resumed /
-        # 失败重试），80 行只够覆盖几十笔单。窗口一滑出去，那条还没补挂的
-        # pending 就永久静默失效（仓位一直裸奔而程序以为处理过了）。
-        # 这里改成「读全文件」，只在超过 _PENDING_SCAN_LIMIT 行时取尾部——
-        # 流水是按天追加的，几百 KB 的读取远比重建一次保护单便宜。
+            return []
         window = lines if len(lines) <= _PENDING_SCAN_LIMIT else lines[-_PENDING_SCAN_LIMIT:]
+        resolved: set[str] = set()
+        found: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for line in reversed(window):
             line = line.strip()
             if not line:
@@ -1307,34 +1453,55 @@ class AutoTrader:
                 continue
             if item.get("kind") == "trigger-resumed":
                 oid = str(item.get("order_id") or "")
-                # 旧版 gave-up 行没有 fill_confirmed 字段：那时补偿链路还没
-                # 校验「订单本身是否成交」，可能是把别人仓位当成自己成交的
-                # 误警（2026-11-17：订单仍 live，却三次全失败后落 gave-up）。
-                # 这种行不算终态，让补偿链路继续观察；新版 gave-up 一定带
-                # fill_confirmed=True（已确认成交），才是终态。
                 status = str(item.get("status") or "")
+                # 旧版 gave-up 行没有 fill_confirmed：不算终态，继续观察。
                 if status == "gave-up" and not item.get("fill_confirmed"):
                     continue
-                # 只有「全部腿都在场」才算处理完毕。partial 是只挂上一部分
-                # （2026-11-17：止损被旧仓位的止损顶掉，只挂上两条止盈），
-                # 仓位仍缺保护，必须允许补偿链路下一轮继续补。
+                # partial = 只挂上一部分腿，仓位仍缺保护，不算结案。
                 if status == "partial":
                     continue
                 if oid:
-                    resumed_ids.add(oid)
+                    resolved.add(oid)
                 continue
-            # 两条补偿链路共用同一套「登记 -> 查持仓 -> 补挂」机制：
-            # ``pending_trigger`` 是突破单计划委托，``pending_fill`` 是限价单
-            # 挂出后尚未成交。两者共同点是「记录时还没有持仓」。
             if not (item.get("pending_trigger") or item.get("pending_fill")):
                 continue
-            if pending is None:
-                pending = item
-        if pending is None:
-            return None
-        if str(pending.get("order_id") or "") in resumed_ids:
-            return None
-        return pending
+            key = str(item.get("order_id") or "") or str(item.get("ts") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(item)
+        out = [
+            item
+            for item in found
+            if (str(item.get("order_id") or "") or str(item.get("ts") or "")) not in resolved
+        ]
+        self._pending_scan_cache = (cache_key, out)
+        return out
+
+    def _last_pending_trigger(self) -> dict[str, Any] | None:
+        """最新一条「还没补挂完」的记录（只关心有没有待办的调用方用）。"""
+        pendings = self._pending_triggers()
+        return pendings[0] if pendings else None
+
+    def pending_watch_active(self) -> bool:
+        """最近是否有一笔「已挂出但还没成交 / 还没补挂」的单子（C 方案用）。
+
+        守护进程据此把补偿检查从 120 秒收紧到 5 秒：限价单从成交到挂上
+        保护单的窗口越短越好，但没必要为了一笔几小时前的陈单一直高频查。
+        记录时间读不出来时按「需要盯」处理（宁可多查几轮）。纯读，不抛异常。
+        """
+        try:
+            pending = self._last_pending_trigger()
+            if not pending:
+                return False
+            ts = self._record_timestamp(pending.get("ts"))
+            if ts <= 0:
+                return True
+            # 用 datetime 而不是 time.time()：本模块没导 time，少一个名字就少
+            # 一个「被 except 吞掉、永远判 False」的坑。
+            return (datetime.now(timezone.utc).timestamp() - ts) <= _PENDING_WATCH_WINDOW_S
+        except Exception:  # noqa: BLE001
+            return False
 
     def _mark_trigger_resumed(
         self,
@@ -1459,6 +1626,130 @@ class AutoTrader:
             filelock.append_line(path, line)
         except Exception as exc:  # noqa: BLE001 — 日志失败不影响交易流程
             logger.warning("AutoTrader 写日志失败（%s）: %s", self.log_path, exc)
+
+    # ── 同向未成交挂单去重（撤旧挂新） ─────────────────────────────────────
+
+    def _cancel_same_side_pendings(
+        self,
+        client: Any,
+        venue_symbol: str,
+        side: str,
+        position_side: str,
+        symbol: str,
+    ) -> tuple[list[str], str]:
+        """撤掉同向未成交的普通挂单，返回 (已撤 ordId 列表, 错误文本)。
+
+        为什么需要：Gate 链只有「同向持仓拦截」，没有「同向挂单去重」。
+        2026-11-21 19:05 与 19:34 两轮分析各挂一笔 buy long 限价单
+        （1635.08 / 1632.63，价差 0.15%，各 200 USDT = 上限）。价格一旦跌到
+        1635 附近两笔会接连成交，名义直接翻倍到 400 USDT。
+
+        边界（刻意保守）：
+        - 只处理普通挂单（orders-pending）。计划委托是 algo 单，走
+          order-algo-pending，不在这里动。
+        - 只撤 accFillSz == 0 的整单。已部分成交的撤掉会留下没人管的裸仓，
+          只告警不撤。
+        - 跳过 reduceOnly（平仓单，不是开仓意图）与 posSide 不一致的腿。
+        - 查询失败重试一次仍失败、或任一撤单失败 → 返回错误文本，调用方
+          必须放弃本次开仓：无法确认是否叠加时，宁可错过一次信号，也不能
+          把名义翻倍。
+        """
+        if not self.dedupe_pending_orders:
+            return [], ""
+        lister = getattr(client, "list_open_orders", None)
+        canceller = getattr(client, "cancel_order", None)
+        if not callable(lister) or not callable(canceller):
+            return [], ""
+        want = str(side or "").strip().lower()
+        if want not in ("buy", "sell"):
+            return [], ""
+
+        orders: list[dict[str, Any]] | None = None
+        last_error = ""
+        for _attempt in (1, 2):
+            result = None
+            try:
+                result = lister(venue_symbol)
+            except Exception as exc:  # noqa: BLE001 — 查询失败不能抛
+                last_error = str(exc)
+                continue
+            if result is None or not getattr(result, "ok", False):
+                last_error = (
+                    str(getattr(result, "message", "") or "")
+                    or "查询未成交挂单失败"
+                )
+                continue
+            raw = getattr(result, "raw", None)
+            rows = raw.get("orders") if isinstance(raw, dict) else None
+            orders = [row for row in (rows or ()) if isinstance(row, dict)]
+            break
+        if orders is None:
+            return [], last_error or "查询未成交挂单失败"
+
+        cancelled: list[str] = []
+        for order in orders:
+            if str(order.get("side") or "").strip().lower() != want:
+                continue
+            if str(order.get("reduceOnly") or "").strip().lower() in ("true", "1"):
+                continue
+            order_pos = str(order.get("posSide") or "").strip().lower()
+            if position_side and order_pos and order_pos != position_side:
+                continue
+            oid = str(order.get("ordId") or "")
+            if not oid:
+                continue
+            filled = to_float(order.get("accFillSz"), 0.0)
+            if filled > 0:
+                logger.warning(
+                    "自动交易：同向旧挂单 %s 已部分成交 %s 张，不撤"
+                    "（撤掉会留下无人管理的仓位），本次新单若成交名义会叠加，"
+                    "请人工确认",
+                    oid,
+                    format_decimal(filled),
+                )
+                continue
+            cancel_result = None
+            try:
+                cancel_result = canceller(venue_symbol, oid)
+            except Exception as exc:  # noqa: BLE001 — 撤单异常按失败处理
+                return cancelled, f"撤单异常（{oid}）：{exc}"
+            if cancel_result is None or not getattr(cancel_result, "ok", False):
+                message = str(getattr(cancel_result, "message", "") or "") or "撤单失败"
+                return cancelled, f"撤单失败（{oid}）：{message}"
+            cancelled.append(oid)
+            self._mark_order_superseded(oid, symbol, order)
+            logger.info(
+                "自动交易：已撤掉同向未成交旧挂单 %s（%s %s @ %s），改为挂新单",
+                oid,
+                want,
+                venue_symbol,
+                format_decimal(to_float(order.get("px"), 0.0)),
+            )
+        return cancelled, ""
+
+    def _mark_order_superseded(
+        self, order_id: str, symbol: str, order: Mapping[str, Any]
+    ) -> None:
+        """给被撤掉的旧挂单落一条终态流水，避免补偿链路一直盯着它。
+
+        _pending_triggers() 认 kind=trigger-resumed 且 status 不是 partial /
+        gave-up 的记录为结案；这里用 order-closed（撤单且零成交），语义与
+        「过期/撤单结案」一致，不会再触发任何补挂动作。
+        """
+        record: dict[str, Any] = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "kind": "trigger-resumed",
+            "status": "order-closed",
+            "venue": self.venue,
+            "symbol": str(symbol or ""),
+            "order_id": str(order_id or ""),
+            "trigger_resumed": True,
+            "fill_confirmed": False,
+            "superseded": True,
+            "cancelled_price": to_float(order.get("px"), 0.0),
+            "message": "同向未成交挂单被新一轮信号取代（撤旧挂新，零成交）",
+        }
+        self._log_record(record)
 
     def _count_today_orders(self) -> int:
         """Count today's executed (non-dry-run) records in the log file.
@@ -2082,6 +2373,49 @@ class AutoTrader:
                     )
                 )
 
+            # A 方案：止损/止盈随母单一起提交，成交瞬间由交易所激活。
+            # 只有合约的限价/市价母单支持（计划委托会被 OKX 51000 拒），
+            # 且 attach 的计划必须与「成交后补挂」一致，否则宁可不带。
+            attach_legs: list[tuple[str, float, float]] = []
+            if (
+                self.venue == "okx"
+                and self.protect_after_entry
+                and self.market_type == MARKET_FUTURES
+                and order_type in (ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET)
+            ):
+                attach_legs = [
+                    (kind, to_float(trigger, 0.0), to_float(leg_qty, 0.0))
+                    for kind, trigger, leg_qty, problem in planned_protections
+                    if not problem
+                    and to_float(trigger, 0.0) > 0
+                    and to_float(leg_qty, 0.0) > 0
+                ]
+
+            # Gate 10.5 — 同向未成交挂单撤旧挂新。
+            # 撤不掉（查不清 / 撤单被拒）就放弃本次开仓：无法确认是否叠加时，
+            # 宁可错过一次信号，也不能让两笔同向挂单把名义翻倍。
+            superseded_orders, dedupe_error = self._cancel_same_side_pendings(
+                client, venue_symbol, side.lower(), position_side, neutral
+            )
+            if dedupe_error:
+                return finish(
+                    AutoTradeOutcome(
+                        executed=False,
+                        dry_run=False,
+                        reason=f"pending-dedupe: {dedupe_error}",
+                        leverage=leverage,
+                        notional_usdt=round(notional, 8),
+                        margin_usdt=round(margin_usdt, 8),
+                    ),
+                    message=(
+                        f"同向旧挂单没能撤掉（{dedupe_error}），本次放弃开仓，"
+                        "避免重复挂单把名义翻倍"
+                    ),
+                )
+            if superseded_orders:
+                record["superseded_orders"] = list(superseded_orders)
+                self.last_superseded_orders = tuple(superseded_orders)
+
             try:
                 if self.venue == "okx":
                     result = client.place_order(
@@ -2097,6 +2431,7 @@ class AutoTrader:
                         position_side=position_side,
                         # 计划委托的触发价就是决策里的入场价
                         trigger_price=order_price,
+                        attach_legs=attach_legs or None,
                     )
                 else:
                     # Binance 没有计划委托：突破单只能退化成市价（由客户端
@@ -2144,6 +2479,13 @@ class AutoTrader:
                     )
                 )
 
+            # 母单是否真的附带了保护单（attachAlgoOrds）。>0 表示交易所侧
+            # 已经在成交瞬间激活了止损/止盈，下面不必再补挂一遍。
+            attach_sent = 0
+            _raw = getattr(result, "raw", None)
+            if isinstance(_raw, dict):
+                attach_sent = int(to_float(_raw.get("attach_sent"), 0.0))
+
             # 计划委托只是挂上去等触发，此刻还没有持仓 —— 绝不能去挂保护单，
             # 那会挂到一个不存在的仓位上。等真正触发成交后，下一轮分析
             # （或人工）再补挂；这条状态如实写进记录，便于事后核对。
@@ -2165,6 +2507,8 @@ class AutoTrader:
                     }
                     for kind, trigger, leg_qty, problem in planned_protections
                 ]
+                if attach_sent:
+                    record["attach_sent"] = attach_sent
                 logger.info(
                     "自动交易：%s 突破单已挂计划委托（触发价 %s），"
                     "触发成交后再挂保护单",
@@ -2202,6 +2546,14 @@ class AutoTrader:
                     }
                     for kind, trigger, leg_qty, problem in planned_protections
                 ]
+                if attach_sent:
+                    record["attach_sent"] = attach_sent
+                    logger.info(
+                        "自动交易：%s 止损已随母单附带（%d 条），成交瞬间生效；"
+                        "止盈仍由成交后补挂",
+                        venue_symbol,
+                        attach_sent,
+                    )
                 logger.info(
                     "自动交易：%s 限价单已挂但尚未成交（ordId=%s），"
                     "成交后下一轮再补挂保护单",
@@ -2244,14 +2596,54 @@ class AutoTrader:
                         slip_bps,
                         self.max_slippage_bps,
                     )
-            protect_orders = self._place_protections(
-                client,
-                venue_symbol=venue_symbol,
-                decision=decision,
-                position_side=position_side,
-                entry_price=fill_price,
-                qty=fill_qty,
-            )
+            if attach_sent > 0:
+                # 2026-11-20：attach 现在只附带止损（带单账户不允许一次附带多条
+                # TP，51078）。止损已在成交瞬间生效，但两条止盈还得在这里补挂 ——
+                # 决策时计划的 TP1/TP2 一条都不能少。
+                #
+                # 补挂走的是 _place_protections 的正常幂等路径：先查在挂条件单，
+                # 止损价位一致就保留（不重复挂、也不撤掉重建），只补缺的止盈腿。
+                # 查不到（网络抖动按「没有在挂单」处理）时 OKX 会用 51088 拒掉
+                # 第二条止损，由客户端自愈分支撤旧重建。
+                record["attach_sent"] = attach_sent
+                logger.info(
+                    "自动交易：%s 成交，止损已随母单附带（%d 条，成交瞬间生效），"
+                    "止盈按计划补挂",
+                    venue_symbol,
+                    attach_sent,
+                )
+                protect_orders = self._place_protections(
+                    client,
+                    venue_symbol=venue_symbol,
+                    decision=decision,
+                    position_side=position_side,
+                    entry_price=fill_price,
+                    qty=fill_qty,
+                )
+                # 补挂结果里若没有「止损已就位」的记录，补一条如实描述 attach 的
+                # 视图：止损确实在交易所侧，不该因为补挂查询没回显就报失败。
+                if attach_legs and not any(
+                    o.ok and o.kind == PROTECT_STOP_LOSS for o in protect_orders
+                ):
+                    protect_orders = tuple(
+                        ProtectionOrder(
+                            kind=kind,
+                            ok=True,
+                            trigger_price=round(to_float(trigger, 0.0), 8),
+                            qty=round(to_float(leg_qty, 0.0), 8),
+                            message="随母单附带（attachAlgoOrds），成交瞬间生效",
+                        )
+                        for kind, trigger, leg_qty in attach_legs
+                    ) + tuple(protect_orders)
+            else:
+                protect_orders = self._place_protections(
+                    client,
+                    venue_symbol=venue_symbol,
+                    decision=decision,
+                    position_side=position_side,
+                    entry_price=fill_price,
+                    qty=fill_qty,
+                )
             if protect_orders:
                 record["protections"] = [
                     {

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING
@@ -56,6 +58,24 @@ def _load_openai() -> Any:
 logger = logging.getLogger(__name__)
 
 _MIMO_REASONING_CACHE = ReasoningCache()
+
+_STREAM_IDLE_TIMEOUT_ENV = "PA_AGENT_STREAM_IDLE_TIMEOUT_S"
+_STREAM_TOTAL_TIMEOUT_ENV = "PA_AGENT_STREAM_TOTAL_TIMEOUT_S"
+
+
+def _stream_timeout_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("bad value for %s=%r, falling back to %s seconds", name, raw, default)
+        return default
+    if value <= 0:
+        logger.warning("non-positive value for %s=%r, falling back to %s seconds", name, raw, default)
+        return default
+    return value
 
 
 @dataclass
@@ -965,6 +985,11 @@ class DeepSeekClient:
         total_tokens = 0
         cached_tokens = 0
 
+        _stream_idle_limit = _stream_timeout_from_env(_STREAM_IDLE_TIMEOUT_ENV, 600.0)
+        _stream_total_limit = _stream_timeout_from_env(_STREAM_TOTAL_TIMEOUT_ENV, 1800.0)
+        _stream_stop = threading.Event()
+        _stream_activity = {"last": time.monotonic(), "abort": ""}
+
         try:
             # Build kwargs with stream_options to get usage in the final chunk.
             # Some providers may not support it; if the create() call itself
@@ -1010,8 +1035,39 @@ class DeepSeekClient:
                 **_rl_kwargs,
             )
 
+            # 2026-11-19 线上事故：网关挂住后 SSE 既无数据也不断开，openai/httpx
+            # 的 timeout 对「连接已建立但静默」的流不生效，整个 tick 永久阻塞
+            # （守护进程 27 分钟既没补偿也没分析）。这里加应用层看门狗：
+            # 空闲或总时长超限就从另一个线程关掉流，主循环立刻失败退出。
+            def _watch_stream() -> None:
+                while not _stream_stop.wait(1.0):
+                    now = time.monotonic()
+                    idle = now - _stream_activity["last"]
+                    total = now - t0
+                    if idle < _stream_idle_limit and total < _stream_total_limit:
+                        continue
+                    _stream_activity["abort"] = (
+                        "idle %.0fs (limit %.0fs)" % (idle, _stream_idle_limit)
+                        if idle >= _stream_idle_limit
+                        else "total %.0fs (limit %.0fs)" % (total, _stream_total_limit)
+                    )
+                    self._log.warning(
+                        "DeepSeekClient stream watchdog fired: %s - closing stream",
+                        _stream_activity["abort"],
+                    )
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001 - close() failure must not keep the watchdog alive
+                        pass
+                    return
+
+            threading.Thread(
+                target=_watch_stream, name="pa-stream-watchdog", daemon=True
+            ).start()
+
             finish_reason: str | None = None
             for chunk in stream:
+                _stream_activity["last"] = time.monotonic()
                 # Check cancellation on each chunk
                 if cancel_token is not None and cancel_token.is_set():
                     raise CancelledError("Request cancelled during streaming")
@@ -1068,31 +1124,49 @@ class DeepSeekClient:
                     if on_content_token is not None:
                         on_content_token(_delta_content)
 
+            if _stream_activity["abort"]:
+                raise RuntimeError(
+                    "%s: stream stalled - %s"
+                    % (self._settings.model, _stream_activity["abort"])
+                )
+
         except CancelledError:
             raise
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000
             self._log.error("DeepSeekClient stream error after %.0f ms: %s", latency_ms, exc)
             _trace_mark(_trace_model, ok=False)
+            if _stream_activity["abort"]:
+                raise RuntimeError(
+                    "%s: stream stalled - %s"
+                    % (self._settings.model, _stream_activity["abort"])
+                ) from exc
             raise
+        finally:
+            _stream_stop.set()
 
         latency_ms = (time.monotonic() - t0) * 1000
-        if finish_reason == "length":
-            # 输出被 max_tokens 截断（最常见是 thinking 吃满预算、正文为空）。
-            # 抛 RuntimeError 让编排层按「截断不可重试」切备用通道，而不是把
-            # 半截 JSON / 空正文送去校验再重试三次。
+        if finish_reason in ("length", "content_filter"):
+            # length：被 max_tokens 截断（最常见是 thinking 吃满预算、正文为空）。
+            # content_filter：被服务商的内容审核拦断，拿到的同样是半截输出。
+            # 两者都要抛 RuntimeError，让编排层按「截断不可重试」切备用通道，
+            # 而不是把半截 JSON / 空正文送去校验再重试三次；错误文本带
+            # truncated，上层 _retryable_call_error() 据此判定不可重试。
             _trace_mark(_trace_model, ok=False)
+            _filtered = finish_reason == "content_filter"
             self._log.warning(
-                "DeepSeekClient stream truncated by max_tokens "
-                "(finish_reason=length, content_chars=%d reasoning_chars=%d "
-                "model=%s base_url=%s)",
+                "DeepSeekClient stream %s (finish_reason=%s, content_chars=%d "
+                "reasoning_chars=%d model=%s base_url=%s)",
+                
+                "blocked by provider content filter" if _filtered else "truncated by max_tokens",
+                finish_reason,
                 len(content),
                 len(reasoning_content),
                 model_name or self._settings.model,
                 self._settings.base_url,
             )
             raise RuntimeError(
-                f"{self._settings.model}: truncated (finish_reason=length)"
+                f"{self._settings.model}: truncated (finish_reason={finish_reason})"
             )
         _trace_mark(_trace_model, ok=True)
 

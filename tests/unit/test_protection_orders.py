@@ -713,6 +713,145 @@ def test_take_profit_legs_below_min_size_still_merge() -> None:
     assert any("已合并" in o.message for o in orders)
 
 
+# ── 两段止盈的取整零头必须补给 TP2（2026-11-22 实测 1.17 张 → 1.16 张）─────
+
+
+@pytest.mark.parametrize(
+    "base_qty, expected_tp1, expected_tp2",
+    [
+        (0.1, 0.5, 0.5),      # 1.00 张 → 正好对半，无零头
+        (0.113, 0.56, 0.57),  # 1.13 张 → 前半段 0.565 向下取整 0.56
+        (0.117, 0.58, 0.59),  # 1.17 张 → 线上实测那一笔，曾剩 0.01 张
+        (0.119, 0.59, 0.60),  # 1.19 张 → 前半段 0.595 向下取整 0.59
+        # 真实链路的总量是「持仓张数 × ctVal」反算出来的，自带浮点尾巴
+        # （1.17 * 0.1 = 0.11699999999999999）；模拟盘实测这个方向曾被判成
+        # 1.16 张，差量补偿失效，两腿仍是 0.58 + 0.58。
+        (1.17 * 0.1, 0.58, 0.59),
+    ],
+)
+def test_take_profit_legs_cover_the_whole_position_after_rounding(
+    base_qty: float, expected_tp1: float, expected_tp2: float
+) -> None:
+    """两段止盈各自按 lotSz 取整后，合计必须等于本仓张数，零头补到 TP2。"""
+    client = _okx_client(_ETH_RULES_SMALL_LOT)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_request(method, path, params=None, body=None, *, signed=True):
+        if method == "POST":
+            sent.append(dict(body or {}))
+        return {"code": "0", "data": [{"algoId": f"A{len(sent)}", "sCode": "0"}]}, ""
+
+    client._request = _fake_request  # type: ignore[assignment]
+
+    plans = plan_protections(
+        position_side="long",
+        entry_price=2000.0,
+        stop_loss=1990.0,
+        take_profit_1=2010.0,
+        take_profit_2=2020.0,
+        total_qty=base_qty,
+    )
+    orders = client.place_protections("ETHUSDT", position_side="long", plans=plans)
+
+    assert [o.ok for o in orders] == [True, True, True]
+    tp_sz = [body.get("sz") for body in sent[1:]]
+    assert tp_sz == [format(expected_tp1, "g"), format(expected_tp2, "g")]
+    assert float(tp_sz[0]) + float(tp_sz[1]) == pytest.approx(
+        expected_tp1 + expected_tp2
+    )
+    # 止损仍是全平语义，不吃这批零头
+    assert sent[0].get("closeFraction") == "1"
+    assert "sz" not in sent[0]
+
+
+def test_short_position_rounding_remainder_also_goes_to_tp2() -> None:
+    """做空方向同样：TP1 取整丢掉的零头由 TP2 吃满。"""
+    client = _okx_client(_ETH_RULES_SMALL_LOT)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_request(method, path, params=None, body=None, *, signed=True):
+        if method == "POST":
+            sent.append(dict(body or {}))
+        return {"code": "0", "data": [{"algoId": f"A{len(sent)}", "sCode": "0"}]}, ""
+
+    client._request = _fake_request  # type: ignore[assignment]
+
+    plans = plan_protections(
+        position_side="short",
+        entry_price=1700.0,
+        stop_loss=1710.0,
+        take_profit_1=1690.0,
+        take_profit_2=1680.0,
+        total_qty=0.117,
+    )
+    orders = client.place_protections("ETHUSDT", position_side="short", plans=plans)
+
+    assert [o.ok for o in orders] == [True, True, True]
+    assert [body.get("sz") for body in sent[1:]] == ["0.58", "0.59"]
+    assert sent[0].get("side") == "buy"
+
+
+def test_missing_tp2_makes_tp1_absorb_the_whole_position() -> None:
+    """只剩一条可用止盈腿（决策没给 TP2 价）时，差额补给这条腿。"""
+    client = _okx_client(_ETH_RULES_SMALL_LOT)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_request(method, path, params=None, body=None, *, signed=True):
+        if method == "POST":
+            sent.append(dict(body or {}))
+        return {"code": "0", "data": [{"algoId": f"A{len(sent)}", "sCode": "0"}]}, ""
+
+    client._request = _fake_request  # type: ignore[assignment]
+
+    plans = plan_protections(
+        position_side="long",
+        entry_price=2000.0,
+        stop_loss=1990.0,
+        take_profit_1=2010.0,
+        take_profit_2=None,
+        total_qty=0.117,
+    )
+    orders = client.place_protections("ETHUSDT", position_side="long", plans=plans)
+
+    by_kind = {o.kind: o for o in orders}
+    # 决策没给 TP2 价 → 那条腿只有一个带 problem 的视图，不会真的发出去
+    assert by_kind[PROTECT_TAKE_PROFIT_2].ok is False
+    # 所以「最后一条可用的止盈腿」是 TP1，它必须吃满整仓 1.17 张
+    assert [body.get("sz") for body in sent if "tpTriggerPx" in body] == ["1.17"]
+    assert sent[0].get("closeFraction") == "1"
+
+
+def test_rounding_remainder_never_overrides_the_merge_path() -> None:
+    """某段低到 minSz 以下时仍走合并，零头补偿不能抢先挂出一条过小的腿。"""
+    rules = dict(_ETH_RULES_SMALL_LOT, min_qty=1.0, step=0.01)
+    client = _okx_client(rules)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_request(method, path, params=None, body=None, *, signed=True):
+        if method == "POST":
+            sent.append(dict(body or {}))
+        return {"code": "0", "data": [{"algoId": f"A{len(sent)}", "sCode": "0"}]}, ""
+
+    client._request = _fake_request  # type: ignore[assignment]
+
+    plans = plan_protections(
+        position_side="long",
+        entry_price=2000.0,
+        stop_loss=1990.0,
+        take_profit_1=2010.0,
+        take_profit_2=2020.0,
+        total_qty=0.117,
+    )
+    orders = client.place_protections("ETHUSDT", position_side="long", plans=plans)
+
+    by_kind = {o.kind: o for o in orders}
+    # 合并是「这一段不单独挂」，所以 TP2 这条视图 ok=False，但原因写得很清楚
+    assert by_kind[PROTECT_TAKE_PROFIT_2].ok is False
+    assert "已合并" in by_kind[PROTECT_TAKE_PROFIT_2].message
+    # 合并后只留一条止盈，量是整仓 1.17 张
+    assert [body.get("sz") for body in sent if "tpTriggerPx" in body] == ["1.17"]
+
+
 # ── 突破单走计划委托（OKX trigger）＋ 滑点告警 ───────────────────────────────
 
 

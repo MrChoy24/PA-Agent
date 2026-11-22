@@ -624,6 +624,23 @@ def test_call_free_rejects_empty_reasoning_only_and_truncated() -> None:
     with pytest.raises(RuntimeError, match="truncated"):
         call_free_candidate(cand, [{"role": "user", "content": "x"}], http_post=_trunc)
 
+    # content_filter：服务商内容审核拦断，输出同样不完整，必须按截断处理
+    def _blocked(url, *, headers, body, timeout):  # noqa: ANN001
+        return 200, {
+            "choices": [
+                {
+                    "message": {"content": '{"gate_result":"wait"'},
+                    "finish_reason": "content_filter",
+                }
+            ]
+        }
+
+    with pytest.raises(RuntimeError) as excinfo:
+        call_free_candidate(cand, [{"role": "user", "content": "x"}], http_post=_blocked)
+    message = str(excinfo.value)
+    assert "truncated" in message, message
+    assert "content_filter" in message, message
+
 
 def test_keyboard_interrupt_propagates_from_post() -> None:
     c1 = FreeCandidate("kilo", "a", "https://api.kilo.ai/api/gateway")
@@ -1171,10 +1188,49 @@ def test_truncated_candidate_is_not_retried_and_goes_into_long_cooldown() -> Non
     assert "max_tokens" in second.message
 
 
+def test_content_filter_candidate_is_not_retried() -> None:
+    """content_filter 是服务商审核拦断，同一 prompt 重试大概率再被拦一次。
+
+    与 finish_reason=length 同等待遇：只调用一次、候选进冷却、错误不可重试。
+    """
+    cand = FreeCandidate("kilo", "m", "https://api.kilo.ai/api/gateway")
+    calls = {"n": 0}
+
+    def _blocked(url, *, headers, body, timeout):  # noqa: ANN001
+        calls["n"] += 1
+        return 200, {
+            "choices": [
+                {
+                    "message": {"content": '{"gate_result":"wait"'},
+                    "finish_reason": "content_filter",
+                }
+            ]
+        }
+
+    failure = run_free_stage_fallback(
+        messages=[{"role": "user", "content": "x"}],
+        validate=lambda _r: Ok(obj={}),
+        primary_api_key="sk-PRIMARY",
+        candidates=[cand],
+        http_post=_blocked,
+        attempts_per_candidate=2,
+    )
+
+    assert isinstance(failure, FreeStageFailure)
+    assert calls["n"] == 1, "content_filter 不能重试"
+    from pa_agent.ai.sensenova_fallback import _in_cooldown
+
+    assert _in_cooldown(cand) is True
+
+
 def test_truncation_is_marked_as_not_retryable() -> None:
     from pa_agent.ai.sensenova_fallback import _retryable_call_error
 
     assert _retryable_call_error(RuntimeError("m: truncated (finish_reason=length)")) is False
+    assert (
+        _retryable_call_error(RuntimeError("m: truncated (finish_reason=content_filter)"))
+        is False
+    ), "被内容审核拦断同样是不可重试"
     assert _retryable_call_error(RuntimeError("m: timeout")) is True
 
 

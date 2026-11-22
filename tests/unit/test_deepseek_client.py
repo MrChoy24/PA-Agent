@@ -636,6 +636,64 @@ def test_stream_chat_keeps_content_on_chunks_that_also_carry_reasoning():
     assert "".join(seen) == reply.content
 
 
+def test_stream_chat_rejects_provider_content_filter():
+    """finish_reason=content_filter 是服务商内容审核拦断，不能当正常回复。
+
+    拿到的同样是半截 JSON；错误文本必须带 truncated 且写明 content_filter，
+    否则上层会把它当普通回复送去校验、再按 JSON 失败重试三次。
+    """
+    from types import SimpleNamespace
+
+    settings = AIProviderSettings(
+        model="stepfun-ai/step-5-preview",
+        base_url=_NVIDIA_BASE,
+        api_key="nvapi-test",
+        thinking=True,
+    )
+    client = DeepSeekClient(settings)
+
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(reasoning_content=None, content='{"decision":'),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+            id="c1",
+            model="m",
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(reasoning_content=None, content=None),
+                    finish_reason="content_filter",
+                )
+            ],
+            usage=None,
+            id="c2",
+            model="m",
+        ),
+    ]
+
+    class _Completions:
+        def create(self, **kwargs):
+            return iter(chunks)
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = MagicMock(completions=_Completions())
+
+    with patch("pa_agent.ai.deepseek_client._OpenAI", _FakeOpenAI):
+        with pytest.raises(RuntimeError) as excinfo:
+            client.stream_chat([{"role": "user", "content": "hi"}])
+
+    message = str(excinfo.value)
+    assert "truncated" in message, message
+    assert "content_filter" in message, message
+
+
 def test_stream_chat_still_separates_pure_reasoning_chunks():
     """纯 reasoning 的 chunk 不能被误当正文塞进 content。"""
     from types import SimpleNamespace

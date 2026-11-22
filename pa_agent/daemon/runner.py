@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 #: 待触发补偿的检查间隔。它不是实时任务，20 秒一次的 tick 不必每轮都查 ——
 #: 每轮都读日志文件 + 打交易所接口，既浪费一次 TLS 握手，也把实盘告警刷满日志。
 _RESUME_CHECK_INTERVAL_S = 120.0
+# C 方案（2026-11-19）：最近 15 分钟内有「挂出未成交 / 成交未补挂」的单子时，
+# 补偿检查收紧到 5 秒一轮。成交到保护单挂上是裸奔窗口，越短越好；
+# 窗口外仍按 120 秒查，免得为陈旧挂单一直高频打私有接口。
+_RESUME_CHECK_FAST_INTERVAL_S = 5.0
+_PENDING_WATCH_WINDOW_S = 900.0
 
 #: 守护进程的本地状态文件（2026-11-17 审计 P1-8）。
 #: 只存「已经分析过的最后一根已收盘 K 线时间」这类重启后必须延续的状态：
@@ -118,6 +123,16 @@ class DaemonRunner:
         self._resume_failure_fingerprint: str | None = None
         #: 上次清理 records/pending 的单调时钟（2026-11-17 保留期）。
         self._last_records_prune_ts: float = 0.0
+        #: 持仓变化监控（2026-11-22）：仓位建立后止盈/止损在交易所侧触发时，
+        #: 程序既不会写流水也不会推钉钉；这里每轮按节流比对一次持仓快照，
+        #: 把开仓 / 加仓 / 减仓 / 平仓变成可见事件。
+        self._position_checked_at: float = 0.0
+        self._position_snapshot: dict[str, dict] | None = None
+        #: 心跳（2026-11-20）：健康检查改成读这个文件，不再打外网拉行情。
+        #: phase 由主循环更新，心跳线程只负责按周期把当前状态落到磁盘。
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_phase = "starting"
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -389,6 +404,66 @@ class DaemonRunner:
         self._auto_trader_key = None
         return True
 
+    # ── heartbeat ────────────────────────────────────────────────────────────
+
+    def _start_heartbeat(self) -> None:
+        """启动守护心跳线程（2026-11-20）。
+
+        容器 HEALTHCHECK 现在读这个心跳文件，不再真的拉一次行情 —— 之前
+        「代理握手超时」会把容器判成 unhealthy，而进程其实活得好好的。
+        线程是 daemon：主循环退出时随进程一起收掉，不会拖住 docker stop。
+        """
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            return
+        from pa_agent.daemon.heartbeat import write_heartbeat
+
+        self._heartbeat_stop.clear()
+        try:
+            write_heartbeat(
+                phase=self._heartbeat_phase,
+                rounds=self._rounds,
+                analyses=self._analyses,
+            )
+        except Exception as exc:  # noqa: BLE001 — 心跳不能拖垮启动
+            logger.warning("心跳首次写入失败（不影响运行）：%s", exc)
+
+        thread = threading.Thread(
+            target=self._heartbeat_loop, name="pa-daemon-heartbeat", daemon=True
+        )
+        self._heartbeat_thread = thread
+        thread.start()
+
+    def _stop_heartbeat(self) -> None:
+        """让心跳线程退出并写最后一次 phase=stopped。"""
+        self._heartbeat_stop.set()
+        self._heartbeat_phase = "stopped"
+        thread = self._heartbeat_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        try:
+            from pa_agent.daemon.heartbeat import write_heartbeat
+
+            write_heartbeat(
+                phase="stopped", rounds=self._rounds, analyses=self._analyses
+            )
+        except Exception:  # noqa: BLE001 — 退出路径不再告警
+            pass
+
+    def _heartbeat_loop(self) -> None:
+        """按周期写心跳；任何异常都只记 debug，绝不让线程死掉。"""
+        from pa_agent.daemon.heartbeat import heartbeat_interval_s, write_heartbeat
+
+        while not self._heartbeat_stop.is_set():
+            try:
+                write_heartbeat(
+                    phase=self._heartbeat_phase,
+                    rounds=self._rounds,
+                    analyses=self._analyses,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("心跳写入异常（忽略）：%s", exc)
+            self._heartbeat_stop.wait(heartbeat_interval_s())
+
     # ── main loop ────────────────────────────────────────────────────────────
 
     def run_forever(self) -> None:
@@ -411,14 +486,17 @@ class DaemonRunner:
                     getattr(auto, "max_daily_orders", 0),
                 )
 
+        self._start_heartbeat()
         self._prune_pending_records()
         while not self._stop.is_set():
             started = time.monotonic()
+            self._heartbeat_phase = "tick"
             try:
                 outcome = self.tick(force=cfg.analyze_on_start and self._analyses == 0)
                 self._prune_pending_records()
                 if outcome.ran:
                     self._consecutive_errors = 0
+                self._heartbeat_phase = "idle"
                 slept = self._sleep_until_next_poll(started)
             except DataSourceTransientError as exc:
                 self._consecutive_errors += 1
@@ -433,6 +511,7 @@ class DaemonRunner:
             if slept and self._stop.is_set():
                 break
 
+        self._stop_heartbeat()
         logger.info("守护进程已停止（共轮询 %d 次，分析 %d 次）", self._rounds, self._analyses)
 
     def _prune_pending_records(self) -> None:
@@ -458,10 +537,33 @@ class DaemonRunner:
             logger.warning("records/pending 清理失败（不影响交易）：%s", exc)
 
     def _sleep_until_next_poll(self, started_monotonic: float) -> bool:
-        """Sleep for the remainder of the poll interval. Returns True if interrupted."""
+        """Sleep for the remainder of the poll interval. Returns True if interrupted.
+
+        C 方案（2026-11-19）：最近有一笔「挂出未成交 / 成交未补挂」的单子时，
+        整个轮询间隔也压到 5 秒。只改补偿检查的节流是不够的 —— 检查挂在
+        tick 里，tick 本身 20 秒才跑一次，成交仍要等最多 20 秒才被发现。
+        这个窗口只覆盖刚挂出去的单子（15 分钟），陈单照常 20 秒一轮。
+        """
         elapsed = time.monotonic() - started_monotonic
-        remaining = max(1.0, self._cfg.poll_interval_s - elapsed)
+        interval = self._cfg.poll_interval_s
+        if self._fast_poll_due():
+            interval = min(interval, _RESUME_CHECK_FAST_INTERVAL_S)
+        remaining = max(1.0, interval - elapsed)
         return bool(self._stop.wait(remaining))
+
+    def _fast_poll_due(self) -> bool:
+        """是否该为「刚挂出去、还没落实保护单」的单子提速轮询。
+
+        任何异常都按 False（常规频率）处理：提速只是优化，
+        不能因为判断失败让主循环变慢或抛异常。
+        """
+        try:
+            trader = self._auto_trader(require_enabled=False)
+            if trader is None:
+                return False
+            return bool(trader.pending_watch_active())
+        except Exception:  # noqa: BLE001
+            return False
 
     # ── one tick ─────────────────────────────────────────────────────────────
 
@@ -482,6 +584,10 @@ class DaemonRunner:
         # 每轮先看一眼「上一条待触发的计划委托有没有成交」，成交了就补挂
         # 止损/TP1/TP2 —— 这是唯一能保证「分析逻辑完全没跑也能补上保护单」的点。
         self._resume_pending_trigger()
+        # 持仓变化监控（2026-11-22）：仓位建立之后，止盈/止损在交易所侧触发是
+        # 完全不可见的（不写流水、不推钉钉，定时停机窗口更是看不到）。这里按
+        # 节流比对一次持仓快照，把变化补成事件。
+        self._watch_positions()
 
         needed = cfg.bar_count + INDICATOR_WARMUP_BARS + 5
         bars: list[KlineBar] = list(self._source.latest_snapshot(needed))
@@ -878,25 +984,33 @@ class DaemonRunner:
     def _resume_pending_trigger(self) -> None:
         """若上一条突破单计划委托已成交，补挂保护单（绝不抛异常）。
 
-        每 ``_RESUME_CHECK_INTERVAL_S`` 秒才真正查一次：待触发补偿不是实时任务，
-        20 秒一次的 tick 不需要每轮都读日志文件 + 打交易所接口。
+        默认每 ``_RESUME_CHECK_INTERVAL_S`` 秒才真正查一次：待触发补偿不是实时
+        任务，20 秒一次的 tick 不需要每轮都打交易所接口。但最近 15 分钟内有
+        待办单时改为 ``_RESUME_CHECK_FAST_INTERVAL_S``（5 秒）—— 成交到挂上
+        保护单之间的裸奔窗口越短越好（C 方案，2026-11-19）。
         """
         # 2026-11-17 审计 P1-3：这里**不再**用 auto_trade.enabled 做门控。
         # 用户关掉自动交易只表示「不要再新开仓」，而之前已经挂到交易所的
         # 限价单 / 计划委托照样会成交 —— 那时仓位已经在场上了。旧实现在这里
         # 直接 return，补偿链路一并停摆：仓位裸奔、还没有任何告警。
         now = time.monotonic()
-        if now - self._resume_checked_at < _RESUME_CHECK_INTERVAL_S:
-            return
-        self._resume_checked_at = now
         try:
             # require_enabled=False：补偿链路只给**已存在**的仓位补挂保护单，
             # 不新开仓，所以不受 enabled 门控（2026-11-17 审计 P1-3）。
             trader = self._auto_trader(require_enabled=False)
             if trader is None:
                 return
-            # 先廉价判断有没有待办，避免白打一次交易所接口
-            if trader._last_pending_trigger() is None:
+            # 先廉价判断有没有待办（文件没变时命中缓存，几乎零成本），
+            # 再决定这一轮用 5 秒还是 120 秒的间隔 —— C 方案的提速点。
+            pending = trader._last_pending_trigger()
+            fast = bool(pending) and trader.pending_watch_active()
+            interval = (
+                _RESUME_CHECK_FAST_INTERVAL_S if fast else _RESUME_CHECK_INTERVAL_S
+            )
+            if now - self._resume_checked_at < interval:
+                return
+            self._resume_checked_at = now
+            if pending is None:
                 # 没有待办 = 上一笔已经处理完，清掉失败指纹，
                 # 让下一笔真正出问题时还能正常告警（2026-11-17 审计 P1-4）。
                 self._resume_failure_fingerprint = None
@@ -1036,8 +1150,8 @@ class DaemonRunner:
 
         ``trader.last_resume_failure`` 由 ``resume_pending_trigger()`` 在
         「0 条挂成功」时写入，成功补挂后会清空 —— 所以这里只要有值就说明
-        当前确实有一笔仓位没有止损。同一条 pending 记录连续失败时每轮只推
-        一次（``attempts`` 递增，达到上限那次带「已放弃重试」）。
+        当前确实有一笔仓位没有止损。同一条 pending 记录最多推两条：第
+        一次失败一条、放弃重试（终态）一条，按订单号去重（2026-11-20 降噪）。
         """
         try:
             report = getattr(trader, "last_resume_failure", None)
@@ -1056,18 +1170,18 @@ class DaemonRunner:
     def _protection_failure_fingerprint(self, report: dict) -> str:
         """把一份 last_resume_failure 压成可比较的指纹（2026-11-17 审计 P1-4）。
 
-        attempts 要算进去：真正在重试的失败每轮 attempts 会 +1，那种必须每轮
-        都告警；而仓位已经平掉 / 计划为空这类早退分支根本不会重跑补挂，
-        attempts 与 reasons 都不变 —— 指纹相同就说明是同一份旧告警。
+        2026-11-20 告警降噪：``attempts`` 不能再算进指纹 —— 每重试一次
+        attempts +1 就是一个新指纹，同一笔失败会连推 3 条「仓位裸奔」
+        告警（线上实测 22:33:46 / 22:35:44 / 22:37:44）。现在只按
+        「哪一笔订单 + 是否终态」去重：第 1 次失败推一条，放弃重试时再
+        推一条，同一笔订单最多 2 条。失败原因也不参与比较 —— 同一笔单
+        缺的腿在重试之间可能变来变去，那不该被当成新的告警。
         """
-        reasons = [str(r) for r in (report.get("reasons") or []) if str(r).strip()]
         return "|".join(
             [
-                str(report.get("order_id") or ""),
+                str(report.get("order_id") or report.get("symbol") or ""),
                 str(report.get("position_side") or ""),
-                str(report.get("attempts") or ""),
                 "final" if report.get("final") else "retry",
-                ";".join(reasons),
             ]
         )
 
@@ -1089,10 +1203,116 @@ class DaemonRunner:
         self._resume_failure_fingerprint = fingerprint
         self._notify_protection_failure(trader)
 
+    # ── 持仓变化监控（2026-11-22）────────────────────────────────────────────
+
+    def _watch_positions(self) -> None:
+        """比对持仓快照，把交易所侧的止盈/止损成交变成可见事件（绝不抛异常）。
+
+        守护进程原来只盯自己挂出但还没成交的委托：仓位建立之后，TP/SL 在交易所
+        侧触发既不写流水也不推钉钉 —— 2026-11-22 两笔止盈（净 +1.08 USDT）就是
+        靠事后对账成交明细才发现的，每天 08:00-18:00 的停机窗口里更是完全看不到。
+        """
+        try:
+            from pa_agent.daemon.position_watch import (
+                diff_snapshots,
+                read_snapshot,
+                snapshot_from_positions,
+                watch_interval_s,
+                write_snapshot,
+            )
+
+            interval = watch_interval_s()
+            if interval <= 0:
+                return
+            now = time.monotonic()
+            if self._position_checked_at and now - self._position_checked_at < interval:
+                return
+            self._position_checked_at = now
+
+            trader = self._auto_trader(require_enabled=False)
+            if trader is None:
+                return
+            # AutoTrader 是包装层，自己不暴露持仓接口：必须先拿底层交易所
+            # 客户端（与 _has_same_side_position 同一写法）。直接
+            # getattr(trader, "list_positions") 拿到的是 None，会静默退出 ——
+            # 2026-11-22 部署后实测三轮 tick 没有任何快照、没有任何日志，就是
+            # 这个原因。
+            client_getter = getattr(trader, "_client", None)
+            if not callable(client_getter):
+                return
+            client = client_getter()
+            lister = getattr(client, "list_positions", None)
+            if not callable(lister):
+                return
+            ok, message, positions = lister()
+            if not ok:
+                logger.debug("持仓变化监控：查询持仓失败（%s）", message)
+                return
+
+            current = snapshot_from_positions(positions)
+            previous = self._position_snapshot
+            if previous is None:
+                # 进程刚起来：先接上停机前那份快照，才能补报停机期间被 TP/SL 打掉
+                # 的仓位（每天 08:00-18:00 的定时停机窗口正是最大的盲区）。
+                previous = read_snapshot()
+            write_snapshot(current)
+            self._position_snapshot = current
+            if previous is None:
+                # 连磁盘上都没有基线：这一份只当基线用，不推事件 —— 否则会把
+                # 启动时刻的既有仓位全报成「刚开仓」。
+                logger.info("持仓变化监控：已建立初始基线（%d 个持仓）", len(current))
+                return
+
+            for event in diff_snapshots(previous, current):
+                self._publish_position_event(event)
+        except Exception as exc:  # noqa: BLE001 - 监控失败不能拖垮主循环
+            logger.warning("持仓变化监控异常（忽略）：%s", exc)
+
+    def _publish_position_event(self, event: dict) -> None:
+        """一条持仓变化：写流水 + 推钉钉，两边各自兜底、互不影响。"""
+        from datetime import datetime
+
+        from pa_agent.daemon.position_watch import event_record, events_path, format_event
+
+        ts_text = datetime.now().astimezone().isoformat(timespec="seconds")
+        try:
+            logger.info(
+                "持仓变化：%s %s（%s → %s 张）",
+                event.get("symbol"),
+                event.get("kind"),
+                event.get("previous_contracts"),
+                event.get("current_contracts"),
+            )
+            from pa_agent.util.filelock import append_line
+
+            record = event_record(event, ts_text=ts_text)
+            append_line(str(events_path()), json.dumps(record, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001 - 少一条流水也不能中断
+            logger.warning("持仓变化流水写入失败（忽略）：%s", exc)
+        try:
+            from pa_agent.notify import dingtalk_notifier
+
+            title, body = format_event(event, ts_text=ts_text)
+            dingtalk_notifier.send_markdown(
+                title, body, settings=self._cfg.settings, order=True
+            )
+        except Exception as exc:  # noqa: BLE001 - 推送失败不影响主循环
+            logger.warning("持仓变化推送异常（忽略）：%s", exc)
+
     # ── health ───────────────────────────────────────────────────────────────
 
     def health_check(self) -> tuple[bool, list[str]]:
-        """Verify config + market data + notifier wiring without running an analysis."""
+        """本机配置 + 心跳自检（2026-11-20 起不再依赖外网）。
+
+        旧实现会真的 create_data_source(...) 拉一次行情、再 import 钉钉模块：
+        结果是把「代理握手超时」这种外部故障判成容器不健康（线上实测
+        ``_ssl.c:994 handshake timed out`` 每 5 分钟翻一次 unhealthy），
+        Docker 的重启策略与运维告警全被噪声带跑。
+
+        现在只回答一个问题：**守护进程还活着、还在写心跳吗**。行情是否可用
+        由业务日志（行情重试 / LLM 失败）体现，不该由 HEALTHCHECK 判死。
+        配置检查保留 —— 它完全是本地判断，且属于「启动前就该发现」的错误。
+        """
         problems: list[str] = []
         cfg = self._cfg
 
@@ -1105,40 +1325,19 @@ class DaemonRunner:
             if not str(getattr(creds, "api_key", "") or ""):
                 problems.append(f"自动交易已启用，但 {venue} 的 API Key 为空")
 
-        try:
-            from pa_agent.data.factory import create_data_source
-
-            source = create_data_source(cfg.data_source)
-            source.connect()
-            source.subscribe(cfg.symbol, cfg.timeframe)
-            bars = source.latest_snapshot(cfg.bar_count + INDICATOR_WARMUP_BARS + 5)
-            if not bars:
-                problems.append(f"{cfg.data_source} 返回空K线（{cfg.symbol} {cfg.timeframe}）")
-            else:
-                logger.info(
-                    "行情自检通过：%s %s 共 %d 根，最新 %s",
-                    cfg.symbol,
-                    cfg.timeframe,
-                    len(bars),
-                    bars[0].ts_open,
-                )
-            source.disconnect()
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"行情自检失败：{exc}")
-
-        try:
-            from pa_agent.notify.dingtalk_notifier import dingtalk_is_active
-
-            if not dingtalk_is_active(cfg.settings):
-                logger.info("钉钉通知未启用（可选）")
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"钉钉模块不可用：{exc}")
-
         if (
             str(getattr(cfg.settings.dingtalk, "webhook_url", "") or "")
             and not str(getattr(cfg.settings.dingtalk, "secret", "") or "")
         ):
             logger.warning("钉钉 Webhook 已填但未填加签密钥：请确认机器人安全设置允许无加签访问。")
+
+        from pa_agent.daemon.heartbeat import check_heartbeat, default_heartbeat_path
+
+        ok, heartbeat_problems = check_heartbeat()
+        if ok:
+            logger.info("心跳自检通过：%s", default_heartbeat_path())
+        else:
+            problems.extend(heartbeat_problems)
 
         return (not problems), problems
 
