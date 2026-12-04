@@ -111,7 +111,10 @@ _FUTURES_PATHS: dict[str, str] = {
     "leverage": "/fapi/v1/leverage",
     "margin_type": "/fapi/v1/marginType",
     "position_mode": "/fapi/v1/positionSide/dual",
-    "positions": "/fapi/v2/position",
+    # 2026-11-25：/fapi/v2/position 早已废弃，请求会被重定向到
+    # www.binance.com/en/error（返回 HTML），list_positions() 从此静默失败 ——
+    # 持仓变化监控不写快照、Gate 5.5 直接 fail-closed 拒掉所有开仓。
+    "positions": "/fapi/v2/positionRisk",
     # 条件单（止损/止盈）与普通下单同一个 endpoint，只是 type 不同
     "conditional_order": "/fapi/v1/order",
 }
@@ -753,7 +756,7 @@ class BinanceTrader:
     def list_positions(self) -> tuple[bool, str, list[dict]]:
         """列出合约持仓 ``(ok, message, positions)``。
 
-        对应 ``GET /fapi/v2/position``，过滤掉 ``positionAmt == 0`` 的空仓。
+        对应 ``GET /fapi/v2/positionRisk``，过滤掉 ``positionAmt == 0`` 的空仓。
         每项精简为：
         ``{"symbol","position_side","size","entry_price","mark_price",
         "unrealized_pnl","leverage","margin"}``，数值全部转 ``float``，

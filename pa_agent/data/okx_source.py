@@ -32,6 +32,17 @@ from pa_agent.util import endpoints, throttle
 
 logger = logging.getLogger(__name__)
 
+#: 现货 id → 实际可用的 id。OKX 的「以 USDT 计价的贵金属代币」只有永续合约、
+#: 没有对应现货（例如 XAU-USDT-SWAP 有，XAU-USDT 现货不存在），而行情层默认
+#: 按现货拼 id。查一次记住，避免每根 K 线都白撞一次 51001。
+_INST_FALLBACK: dict[str, str] = {}
+
+
+def _is_missing_instrument(exc: BaseException) -> bool:
+    """OKX 的「这个 instId 不存在」错误（51001 / Instrument ID does not exist）。"""
+    text = str(exc)
+    return "51001" in text or "does not exist" in text or "Instrument ID" in text
+
 # Map our timeframe strings → OKX bar strings
 _TF_MAP: dict[str, str] = {
     "1m":  "1m",
@@ -235,8 +246,12 @@ class OKXSource(DataSource):
     # ── Discovery ─────────────────────────────────────────────────────────────
 
     def list_symbols(self) -> list[str]:
-        """Curated neutral USDT pairs (offline-safe, deterministic)."""
-        return list(COMMON_SYMBOLS)
+        """Curated neutral USDT pairs (offline-safe, deterministic).
+
+        追加 `XAUUSDT`：OKX 有 `XAU-USDT-SWAP`（2026-11-26 实测 state=live），
+        Binance 没有这个对，所以只加在 OKX 这边，不动 `COMMON_SYMBOLS`。
+        """
+        return list(COMMON_SYMBOLS) + ["XAUUSDT"]
 
     def supported_timeframes(self) -> list[str]:
         return list(_TF_MAP.keys())
@@ -331,7 +346,19 @@ class OKXSource(DataSource):
 
     def _fetch_rows(self, inst_id: str, bar: str, limit: int) -> list[list]:
         """Fetch up to *limit* raw candle rows, paging with the ``after`` cursor."""
-        rows = self._request_candles(inst_id, bar, min(limit, _CANDLES_MAX))
+        origin = inst_id
+        inst_id = _INST_FALLBACK.get(origin, origin)
+        try:
+            rows = self._request_candles(inst_id, bar, min(limit, _CANDLES_MAX))
+        except DataSourceTransientError as exc:
+            swap_id = f"{origin}-SWAP"
+            if origin.endswith("-SWAP") or not _is_missing_instrument(exc):
+                raise
+            # 该品种只有永续、没有现货（XAUUSDT 这类贵金属代币）：换永续再试一次。
+            rows = self._request_candles(swap_id, bar, min(limit, _CANDLES_MAX))
+            _INST_FALLBACK[origin] = swap_id
+            inst_id = swap_id
+            logger.info("OKX 现货品种 %s 不存在，改用永续 %s", origin, swap_id)
         if limit <= _CANDLES_MAX or not rows:
             return rows
 

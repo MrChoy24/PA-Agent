@@ -29,6 +29,13 @@ _METAL_BASES: frozenset[str] = frozenset(
     {"XAU", "XAG", "XPT", "XPD", "GLD", "SLV", "GOLD", "SILVER"}
 )
 
+#: 交易所真的上了「以 USDT 计价的贵金属代币」合约，这些对是合法交易对：
+#: OKX 有 XAU-USDT-SWAP（每张 0.001 盎司，2026-11-26 实测 state=live），
+#: XAUT-USDT / PAXG-USDT 也有现货。它们只是**基础代码**撞上了上面的贵金属名单，
+#: 不能因为一份 MT5 时代的老配置（XAUUSDm）就把真实合约一起拒掉。
+#: 注意只白名单这三个精确对，裸的 XAUUSD / XAUUSDm 仍然回落默认品种。
+_METAL_QUOTE_OK: frozenset[str] = frozenset({"XAUUSDT", "XAUTUSDT", "PAXGUSDT"})
+
 
 def normalize_crypto_symbol(symbol: str) -> str:
     """Normalize a crypto pair to the neutral ``BASEQUOTE`` form.
@@ -53,6 +60,8 @@ def normalize_crypto_symbol(symbol: str) -> str:
                 neutral = neutral[: -len(suffix)]
     if not neutral:
         return CRYPTO_DEFAULT_SYMBOL
+    if neutral in _METAL_QUOTE_OK:
+        return neutral
     for quote in _CRYPTO_QUOTES:
         if neutral.endswith(quote) and len(neutral) > len(quote):
             base = neutral[: -len(quote)]

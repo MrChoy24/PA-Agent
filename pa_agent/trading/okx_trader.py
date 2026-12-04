@@ -450,11 +450,11 @@ class OKXTrader:
             return self._normalize_swap_inst_id(inst_id)
         return self._normalize_inst_id(inst_id)
 
-    def _pending_algo_orders(self, inst_id: str) -> list[dict[str, Any]]:
-        """挡在当前交易对上的在挂条件单（``orders-algo-pending``）。
+    def list_algo_orders(self, inst_id: str) -> tuple[bool, str, list[dict[str, Any]]]:
+        """只读查询在挂条件单；失败返回 ok=False（与「真的没有」区分开）。
 
-        查询失败一律返回空列表：宁可重复挂一次（后面的幂等判断兜底），
-        也不能因为一次查询抖动就让保护单完全挂不上。
+        保护单补偿链路的 _pending_algo_orders 故意把失败当空列表（宁可重复挂一次），
+        但「仓位保护巡检」必须能分辨两者：查询抖动时误报裸仓会让运维对告警脱敏。
         """
         payload, err = self._request(
             "GET",
@@ -462,12 +462,23 @@ class OKXTrader:
             signed=True,
         )
         if payload is None:
+            return False, str(err or "查询在挂条件单失败"), []
+        rows = payload.get("data") or []
+        return True, "ok", [r for r in rows if isinstance(r, dict)]
+
+    def _pending_algo_orders(self, inst_id: str) -> list[dict[str, Any]]:
+        """挡在当前交易对上的在挂条件单（``orders-algo-pending``）。
+
+        查询失败一律返回空列表：宁可重复挂一次（后面的幂等判断兜底），
+        也不能因为一次查询抖动就让保护单完全挂不上。
+        """
+        ok, err, rows = self.list_algo_orders(inst_id)
+        if not ok:
             logger.warning(
                 "查询 %s 在挂条件单失败（%s），本次按「没有在挂单」处理", inst_id, err
             )
             return []
-        rows = payload.get("data") or []
-        return [r for r in rows if isinstance(r, dict)]
+        return rows
 
     def _instrument_rules(
         self, inst_id: str, inst_type: str | None = None

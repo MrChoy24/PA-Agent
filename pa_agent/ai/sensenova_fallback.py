@@ -4,6 +4,8 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
+import re
 import threading
 import time
 import traceback
@@ -77,7 +79,16 @@ _REASONING_CJK_SHARE_KILO: dict[str, float] = {
     "stealth/glyph-cluster": -1.0,
 }
 
-#: 首选的轮换顺序，按上面的中文占比降序（测试会强制校验这个偏序）。
+#: 首选的轮换顺序：可推理路由在前，档内按中文占比降序（测试强制校验这个偏序，仅前两位按可用性放宽）。
+#:
+#: 2026-12-01 调整（用户「试着调整候选顺序」授权）：nvidia/nemotron-3.5-super-vl 提到第一、
+#: particle-1 降到第二。原因：particle-1 的上游（OpenRouter 免费路由）当天反复返回 429
+#: 「particle-ai/particle-1:free is temporarily rate-limited upstream. Please retry shortly」，
+#: 容器内直连实测 3 次里 2 次 429（2~3 秒后即恢复），同场 super-vl 3/3 全 200（0.8~1.6 秒）。
+#: 影子每轮都先撞 particle-1，这是 429 率 27.4%（20/73）的唯一来源。两者中文占比
+#: 39% → 23% 仍是全池前二，换来每轮少一次必然失败的首调；其余顺序不动。
+#:
+#: ==== 以下为 2026-11-22 原始说明（历史，已被上面的调整覆盖）====
 #:
 #: 2026-11-22 重排的三个要点：
 #:   1. particle-1 升到第一：中文占比最高（0.392）、响应最快（2.4 秒）、
@@ -87,8 +98,8 @@ _REASONING_CJK_SHARE_KILO: dict[str, float] = {
 #:   3. 删掉 cohere/north-mini-code:free：已从网关 isFree 清单下架。
 #:      留着它只会让每次分析先撞一个必然 404 的路由。
 _PREFERRED_KILO = (
-    "particle-ai/particle-1:free",                       # 中文 39%   483 字   2.4 秒
-    "nvidia/nemotron-3.5-super-vl:free",                 # 中文 23%   538 字   6.8 秒
+    "nvidia/nemotron-3.5-super-vl:free",                 # 中文 23%   538 字   6.8 秒   3/3 稳定
+    "particle-ai/particle-1:free",                       # 中文 39%   483 字   2.4 秒   上游 429 频繁
     "reflection/beam-free",                              # 中文 20%   793 字   4.2 秒
     "recursive/flint-v1.0:free",                         # 中文 17%  3344 字  30.1 秒
     "openrouter/free",                                   # 中文  2%  1061 字  10.4 秒
@@ -319,11 +330,53 @@ def _is_truncation_error(exc: BaseException) -> bool:
     return "truncated" in str(exc).lower()
 
 
+#: 从错误文本里认 HTTP 状态码时按这个顺序匹配（429 是影子分析的关键指标，
+#: 各家网关的措辞不一，所以先认它）。
+_HTTP_STATUS_CANDIDATES = (429, 413, 400, 401, 403, 404, 410, 415, 422, 500, 502, 503, 504)
+
+
+def http_status_from_error(exc: BaseException) -> int | None:
+    """Best-effort HTTP status parsed out of an upstream error message.
+
+    OpenAI SDK 的异常文本形如 "Error code: 429 - {...}"，但免费车道也会遇到
+    自研网关的裸文本；只认已知状态码，认不出就返回 None，绝不猜。
+    """
+    text = str(exc)
+    for code in _HTTP_STATUS_CANDIDATES:
+        if re.search(r"\b%d\b" % code, text):
+            return code
+    return None
+
+
 #: 免费候选的实际上下文窗口。它们全是 8k~32k 级别的小模型，而本项目的两阶段
 #: 提示词实测 7~10 万 tokens，根本装不下。免费池对此的唯一防御是真撞一次
 #: ``finish_reason=length`` 之后记 30 分钟（见 :func:`mark_prompt_too_large`），
 #: 那一次实测要等 60~140 秒。这里改成开跑前先用本地估算挡住，把这段等待归零。
 _FREE_CONTEXT_WINDOW_TOKENS = 32768
+
+
+def _free_env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def free_context_window_tokens() -> int:
+    """Free candidates' assumed context window (env overridable).
+
+    默认 32768；影子分析（pa_agent.shadow）测的是「真实提示词到底能不能被
+    免费池吃下」，需要把这条本地估算闸门调大，所以在那个进程里用
+    PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS 覆盖，生产默认值保持不变。
+    """
+    return _free_env_int("PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS", _FREE_CONTEXT_WINDOW_TOKENS)
+
+
+def free_output_budget_tokens() -> int:
+    """max_tokens budget deducted from the window before comparing."""
+    return _free_env_int("PA_AGENT_FREE_OUTPUT_BUDGET_TOKENS", _DEFAULT_MAX_TOKENS)
 
 
 def estimate_prompt_tokens(messages: Iterable[dict[str, Any]] | None) -> int:
@@ -349,14 +402,16 @@ def estimate_prompt_tokens(messages: Iterable[dict[str, Any]] | None) -> int:
 def prompt_exceeds_free_window(
     messages: Iterable[dict[str, Any]] | None,
     *,
-    max_tokens: int = _DEFAULT_MAX_TOKENS,
+    max_tokens: int | None = None,
 ) -> bool:
     """True when the prompt cannot fit any free candidate's context window.
 
     命中时调用方应直接放弃免费链路——不是「这一轮运气不好」，而是这份提示词
     在数学上就装不进 8k~32k 的窗口，轮换多少个候选都只会各烧一次超时。
+    窗口与输出预算都可用 env 覆盖（见 free_context_window_tokens）。
     """
-    return estimate_prompt_tokens(messages) > _FREE_CONTEXT_WINDOW_TOKENS - max_tokens
+    budget = free_output_budget_tokens() if max_tokens is None else int(max_tokens)
+    return estimate_prompt_tokens(messages) > free_context_window_tokens() - budget
 
 
 def is_cancel_or_interrupt(exc: BaseException) -> bool:
@@ -1175,6 +1230,7 @@ def run_free_stage_fallback(
                         ok=False,
                         error=str(exc),
                         latency_ms=latency_ms,
+                        http_status=http_status_from_error(exc),
                         traceback=traceback.format_exc(),
                     )
                 )

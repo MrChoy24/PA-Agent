@@ -314,6 +314,25 @@ class SettingsDialog(QDialog):
         self._auto_min_conf_spin.setToolTip("AI 给出的 trade_confidence 低于该值不下单。")
         auto_form.addRow("最低置信度:", self._auto_min_conf_spin)
 
+        self._auto_min_rr_spin = QDoubleSpinBox()
+        self._auto_min_rr_spin.setRange(0.0, 10.0)
+        self._auto_min_rr_spin.setDecimals(2)
+        self._auto_min_rr_spin.setSingleStep(0.1)
+        self._auto_min_rr_spin.setToolTip(
+            "计划盈亏比 = |止盈价 - 入场价| / |入场价 - 止损价|；"
+            "低于该值不下单，0 = 关闭。\n"
+            "回放显示盈亏比约 1.0 的信号整体为负，建议 1.2。"
+        )
+        auto_form.addRow("最低盈亏比:", self._auto_min_rr_spin)
+
+        self._auto_breakeven_check = QCheckBox("TP1 成交后剩余腿止损移到保本")
+        self._auto_breakeven_check.setToolTip(
+            "开启后：有一段止盈成交、持仓数量减少，且现价已离开入场价 0.05% 以上时，\n"
+            "把剩余仓位的止损抬到入场价（保本）。\n"
+            "关掉 = 回到旧行为：TP1 落袋后剩半仓继续用最初的止损价。"
+        )
+        auto_form.addRow("TP1 后保本:", self._auto_breakeven_check)
+
         self._auto_max_notional_spin = QDoubleSpinBox()
         self._auto_max_notional_spin.setRange(1.0, 1_000_000.0)
         self._auto_max_notional_spin.setDecimals(2)
@@ -327,6 +346,14 @@ class SettingsDialog(QDialog):
         self._auto_daily_spin.setRange(0, 1_000)
         self._auto_daily_spin.setToolTip("每日最多下单次数；0 = 不限制。")
         auto_form.addRow("每日单数上限:", self._auto_daily_spin)
+        self._auto_open_pos_spin = QSpinBox()
+        self._auto_open_pos_spin.setRange(0, 50)
+        self._auto_open_pos_spin.setToolTip(
+            "最多同时持有几个仓位（按「有持仓的品种数」计）；0 = 不限制。\n"
+            "多品种盯盘时这是总敞口的天花板：5 个品种各开一单就是 5 个仓位。\n"
+            "查询持仓失败时按「未知」处理并拒单，宁可错过也不加仓。"
+        )
+        auto_form.addRow("同时持仓上限:", self._auto_open_pos_spin)
 
         self._auto_deviation_spin = QDoubleSpinBox()
         self._auto_deviation_spin.setRange(0.0, 100.0)
@@ -393,10 +420,19 @@ class SettingsDialog(QDialog):
             v_idx = self._auto_venue_combo.findData(venue)
             self._auto_venue_combo.setCurrentIndex(v_idx if v_idx >= 0 else 0)
             self._auto_min_conf_spin.setValue(int(getattr(auto, "min_confidence", 60)))
+            self._auto_min_rr_spin.setValue(
+                float(getattr(auto, "min_planned_rr", 0.0) or 0.0)
+            )
+            self._auto_breakeven_check.setChecked(
+                bool(getattr(auto, "move_stop_to_breakeven", True))
+            )
             self._auto_max_notional_spin.setValue(
                 float(getattr(auto, "max_notional_usdt", 50.0))
             )
             self._auto_daily_spin.setValue(int(getattr(auto, "max_daily_orders", 10)))
+            self._auto_open_pos_spin.setValue(
+                int(getattr(auto, "max_open_positions", 0) or 0)
+            )
             self._auto_deviation_spin.setValue(
                 float(getattr(auto, "max_price_deviation_pct", 0.3) or 0.0)
             )
@@ -612,8 +648,13 @@ class SettingsDialog(QDialog):
             auto.dry_run = self._auto_dry_run_check.isChecked()
             auto.venue = str(self._auto_venue_combo.currentData() or "binance")
             auto.min_confidence = self._auto_min_conf_spin.value()
+            auto.min_planned_rr = float(self._auto_min_rr_spin.value())
+            auto.move_stop_to_breakeven = bool(
+                self._auto_breakeven_check.isChecked()
+            )
             auto.max_notional_usdt = float(self._auto_max_notional_spin.value())
             auto.max_daily_orders = self._auto_daily_spin.value()
+            auto.max_open_positions = int(self._auto_open_pos_spin.value())
             auto.max_price_deviation_pct = float(self._auto_deviation_spin.value())
             auto.allowed_symbols = [
                 part.strip().upper()

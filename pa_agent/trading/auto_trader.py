@@ -59,12 +59,14 @@ import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 from pa_agent.data.crypto_common import normalize_neutral, to_okx_inst_id
+from pa_agent.trading import breakeven as breakeven_rules
 from pa_agent.trading.binance_trader import BinanceTrader
 from pa_agent.trading.common import (
     DEFAULT_MAX_PRICE_DEVIATION_PCT,
@@ -270,6 +272,26 @@ def _parse_confidence(decision: Mapping[str, Any]) -> int | None:
         return None
 
 
+def _diagnosis_direction(decision: Mapping[str, Any]) -> str:
+    """阶段一诊断方向（bearish / neutral / bullish），取不到时返回空串。
+
+    优先读 diagnosis_summary.direction（daemon 与 GUI 的 inner 决策里都带这个
+    字典，见 merge_stage2_for_panels），其次读决策自身的 diagnosis_direction /
+    direction。都没有时返回空串 —— Gate 3.5 会把「读不到方向」按 fail-closed
+    处理（拒绝做多），因为这条闸门的存在意义就是不许在趋势不明时逆势开多。
+    """
+    summary = decision.get("diagnosis_summary")
+    if isinstance(summary, Mapping):
+        raw = summary.get("direction")
+        if raw:
+            return str(raw).strip().lower()
+    for key in ("diagnosis_direction", "direction"):
+        raw = decision.get(key)
+        if raw:
+            return str(raw).strip().lower()
+    return ""
+
+
 def _waits_for_price(
     order_type: str,
     side: str,
@@ -376,6 +398,27 @@ class AutoTrader:
         self.min_confidence: int = int(to_float(opts.get("min_confidence"), 60))
         self.max_notional_usdt: float = to_float(opts.get("max_notional_usdt"), 50.0)
         self.max_daily_orders: int = int(to_float(opts.get("max_daily_orders"), 10))
+        #: 同时持仓上限（0 = 不限制）。2026-11-25 新增：多品种后需要按「有持仓的
+        #: 品种数」收敛总敞口，只数当日下单次数管不住这一点。
+        self.max_open_positions: int = int(to_float(opts.get("max_open_positions"), 0))
+        #: 计划盈亏比下限（|止盈 - 入场| / |入场 - 止损|）；0 = 关闭。见 Gate 4.6。
+        #: 2026-11-26 新增：回放显示盈亏比约 1.0 的信号整体为负，提到 1.2 后转正。
+        self.min_planned_rr: float = max(
+            0.0, to_float(opts.get("min_planned_rr"), 0.0)
+        )
+        #: True = 禁止逆势做多（2026-12-04）。只有阶段一诊断方向 bullish 才放行
+        #: 做多；bearish / neutral / 读不到方向时拒绝做多。做空不受影响。
+        #: 依据 ETHUSDT 1h 439 根两阶段回放的机械执行回测：做多 88 笔合计 -38.8R
+        #: （胜率 27%），而「顺 bearish 诊断做空」80 笔 +29.7R —— 逆势多单是最大
+        #: 的单一亏损来源。默认关闭，避免改变存量部署的行为；只从 settings.json
+        #: 读，不给环境变量通道（与 min_confidence / min_planned_rr 同属硬风控）。
+        self.block_counter_trend_long: bool = bool(
+            opts.get("block_counter_trend_long", False)
+        )
+        #: 方向一致性硬闸：诊断 neutral 或方向与诊断相反时不开仓（见 Gate 3.6）。
+        self.require_direction_consistency: bool = bool(
+            opts.get("require_direction_consistency", False)
+        )
         self.allowed_symbols: tuple[str, ...] = tuple(
             text
             for text in (self._neutral_symbol(s) for s in (opts.get("allowed_symbols") or ()))
@@ -454,6 +497,10 @@ class AutoTrader:
         self.protect_after_entry: bool = bool(opts.get("protect_after_entry", True))
         # TP1 拿多少比例（0~1）；剩下的给 TP2。止损永远全量。
         self.tp1_fraction: float = to_float(opts.get("tp1_fraction"), 0.5)
+        # TP1 成交后把剩余腿的止损抬到保本价（2026-11-28）。默认开。
+        self.move_stop_to_breakeven: bool = bool(
+            opts.get("move_stop_to_breakeven", True)
+        )
 
         # ── 滑点告警 ──
         # 成交均价与决策入场价相差超过这个 bps（万分之一）就告警。
@@ -630,6 +677,106 @@ class AutoTrader:
             logger.debug("AutoTrader 取 %s 参考价失败: %s", self.venue, exc)
             return 0.0
 
+    # ── 预期成交价与止损重锚（2026-11-23 裸奔事故） ─────────────────────────
+
+    def _expected_fill_price(
+        self,
+        order_type: str,
+        side: str,
+        plan_price: float,
+        venue_price: float,
+    ) -> float:
+        """这单大概率会以什么价成交 —— 保护单几何必须按**这个价**校验。
+
+        限价单有两种命运：价格还没到、真在等回踩时，成交价≈挂单价；
+        价格已经穿过挂单价时，一发出就以**更优的现价**立即成交。
+
+        后者正是 2026-11-23 那次裸奔：决策价 1723.58、实际成交 1719.69，
+        而止损给的是 1720.08 —— 在交易所眼里「止损已经翻到入场价上方」，
+        随母单附带的 attachAlgoOrds 被拒；成交后本地几何校验又把它判成
+        「触发价没有低于入场价」直接丢弃，于是仓位上只剩两条止盈，
+        向下没有任何东西接住。
+
+        取不到现价时退回挂单价，与改动前的行为完全一致。
+        """
+        planned = to_float(plan_price, 0.0)
+        live = to_float(venue_price, 0.0)
+        if planned <= 0:
+            return 0.0
+        if live <= 0:
+            return planned
+        if _waits_for_price(order_type, side, planned, live):
+            return planned
+        return live
+
+    @staticmethod
+    def _reanchor_stop_price(
+        *,
+        position_side: Any,
+        plan_entry: float,
+        stop_price: Any,
+        fill_price: float,
+    ) -> float:
+        """成交价越过止损时，按**原风险距离**把止损重锚到正确的一侧。
+
+        关键在「保距离、不保绝对价」：模型给的 1720.08 表达的语义是
+        「亏 3.50 点就走」，锚点从决策价 1723.58 换成成交价 1719.69 之后，
+        等风险的价位是 1716.19 —— 而不是把 1720.08 原样搬过去
+        （搬过去在交易所看来已经是「入场即止盈」的位置，必然挂不上）。
+
+        无法重锚（缺价 / 风险距离为 0 / 方向不合法）时返回 ``0.0``，
+        由调用方保留原值。
+        """
+        side = normalize_position_side(position_side)
+        if side not in (POSITION_LONG, POSITION_SHORT):
+            return 0.0
+        entry = to_float(plan_entry, 0.0)
+        stop = to_float(stop_price, 0.0)
+        fill = to_float(fill_price, 0.0)
+        if entry <= 0 or stop <= 0 or fill <= 0:
+            return 0.0
+        risk = abs(entry - stop)
+        if risk <= 0:
+            return 0.0
+        anchored = fill - risk if side == POSITION_LONG else fill + risk
+        if anchored <= 0:
+            return 0.0
+        # 浮点减法会留下 1722.8100000000002 这种尾巴：日志、记录、
+        # 以及成交后补挂时的价位都直接读这个值，先抹到 8 位小数
+        # （真正的 tick 对齐由交易层的 floor_to_precision 负责）。
+        return round(anchored, 8)
+
+    def _protection_problems(
+        self,
+        decision: Mapping[str, Any],
+        *,
+        position_side: str,
+        entry_price: float,
+    ) -> list[str]:
+        """按给定入场价校验三条保护腿，返回「给了价却方向矛盾」的说明。
+
+        缺价（决策没给 TP2）不算矛盾 —— 那种情况只会少挂一条腿、不会裸奔，
+        而且 STAGE2 契约里 TP2 本来就是可选的，所以用
+        ``to_float(px, 0.0) > 0`` 把「没给价」的腿过滤掉。
+        """
+        if entry_price <= 0:
+            return []
+        return [
+            f"{protection_label(kind)}: {problem}"
+            for kind, px, _qty, problem in plan_protections(
+                position_side=position_side,
+                entry_price=entry_price,
+                stop_loss=decision.get(
+                    "stop_loss_price", decision.get("stop_loss")
+                ),
+                take_profit_1=decision.get("take_profit_price"),
+                take_profit_2=decision.get("take_profit_price_2"),
+                total_qty=1.0,
+                tp1_fraction=self.tp1_fraction,
+            )
+            if problem and to_float(px, 0.0) > 0
+        ]
+
     # ── 开仓后的保护单（止损 / TP1 / TP2） ────────────────────────────────
 
     def _slippage_bps(self, decision_price: float, fill_price: float) -> float | None:
@@ -762,6 +909,48 @@ class AutoTrader:
             total_qty=qty,
             tp1_fraction=self.tp1_fraction,
         )
+        # 第二道兜底（2026-11-23 裸奔事故）：成交价如果已经越过决策给的止损，
+        # ``plan_protections`` 会把止损腿判成「触发价没有低于入场价」直接丢弃，
+        # 于是仓位上只剩两条止盈 —— 单边保护，跌下去没有任何东西接住。
+        # 这里按**原风险距离**把它重锚到正确的一侧再挂：宁可止损位挪一点，
+        # 也绝不允许仓位裸奔。Gate 4.5 已经用预计成交价拦过一遍，能走到
+        # 这里说明当时没算准（取不到现价、或成交价偏离更大），必须再兜一次。
+        _stop_problem = next(
+            (
+                problem
+                for kind, _px, _q, problem in plans
+                if kind == PROTECT_STOP_LOSS and problem
+            ),
+            "",
+        )
+        if _stop_problem:
+            _fixed_stop = self._reanchor_stop_price(
+                position_side=position_side,
+                plan_entry=self._entry_price(decision, 0.0),
+                stop_price=decision.get(
+                    "stop_loss_price", decision.get("stop_loss")
+                ),
+                fill_price=entry_price,
+            )
+            if _fixed_stop > 0:
+                logger.warning(
+                    "自动交易：%s 成交价 %s 已越过原止损（%s）—— "
+                    "按原风险距离把止损重锚到 %s 后照常挂出"
+                    "（绝不允许仓位裸奔）",
+                    venue_symbol,
+                    format_decimal(entry_price),
+                    _stop_problem,
+                    format_decimal(_fixed_stop),
+                )
+                plans = plan_protections(
+                    position_side=position_side,
+                    entry_price=entry_price,
+                    stop_loss=_fixed_stop,
+                    take_profit_1=decision.get("take_profit_price"),
+                    take_profit_2=decision.get("take_profit_price_2"),
+                    total_qty=qty,
+                    tp1_fraction=self.tp1_fraction,
+                )
         # tdMode 用持仓自己的 mgnMode（见 ``_held_position_detail`` 的说明）；
         # 查不到时传 None，让客户端退回实例默认值。
         try:
@@ -785,12 +974,230 @@ class AutoTrader:
             )
 
         orders = tuple(orders or ())
+        # 记下这一仓的原始止损 / 总张数：TP1 成交后靠它判断「已经减仓」。
+        self._remember_breakeven_baseline(
+            venue_symbol=venue_symbol,
+            position_side=position_side,
+            entry_price=entry_price,
+            qty=qty,
+            plans=plans,
+        )
         for order in orders:
             if order.ok:
                 logger.info("自动交易：%s %s", venue_symbol, order.describe())
             else:
                 logger.warning("自动交易：%s %s", venue_symbol, order.describe())
         return orders
+
+    # ── TP1 后保本止损（2026-11-28）─────────────────────────────────────────
+
+    def _tick_size(self, client: Any, venue_symbol: str) -> float:
+        """取合约最小价格变动；取不到返回 0（对齐函数会原样返回）。"""
+        rules_fn = getattr(client, "_instrument_rules", None)
+        if not callable(rules_fn):
+            return 0.0
+        try:
+            rules = rules_fn(venue_symbol, "SWAP")
+        except Exception as exc:  # noqa: BLE001 — 取规则失败只影响对齐精度
+            logger.debug("AutoTrader：取 %s 合约规则失败: %s", venue_symbol, exc)
+            return 0.0
+        if not isinstance(rules, Mapping):
+            return 0.0
+        return to_float(rules.get("tick"), 0.0)
+
+    def _remember_breakeven_baseline(
+        self,
+        *,
+        venue_symbol: str,
+        position_side: str,
+        entry_price: float,
+        qty: float,
+        plans: Any,
+    ) -> None:
+        """把这一仓的「原始止损 + 总张数」记进状态文件，供 TP1 成交后比对。
+
+        plans 是 plan_protections 的形状 (kind, trigger_price, qty, problem)；
+        带 problem 的腿本来就挂不出去，不参与判断。写失败只 debug ——
+        记不下基线最多是「这一轮不保本」，绝不能让开仓流程变脆。
+        """
+        if not self.move_stop_to_breakeven:
+            return
+        stop_px = 0.0
+        tp1_qty = 0.0
+        for kind, price, leg_qty, problem in plans or ():
+            if str(problem or "").strip():
+                continue
+            if kind == PROTECT_STOP_LOSS and stop_px <= 0:
+                stop_px = to_float(price, 0.0)
+            elif kind == PROTECT_TAKE_PROFIT_1:
+                tp1_qty = to_float(leg_qty, 0.0)
+        if stop_px <= 0 or to_float(qty, 0.0) <= 0 or to_float(entry_price, 0.0) <= 0:
+            return
+        try:
+            path = breakeven_rules.default_state_path()
+            state = breakeven_rules.load_state(path)
+            key = breakeven_rules.upsert_baseline(
+                state,
+                symbol=venue_symbol,
+                position_side=position_side,
+                entry_price=entry_price,
+                total_qty=qty,
+                stop_price=stop_px,
+                tp1_qty=tp1_qty,
+                now=time.time(),
+            )
+            breakeven_rules.save_state(state, path)
+            logger.info(
+                "自动交易：%s 记录保本基线（键 %s，原始止损 %s，总张数 %s）",
+                venue_symbol,
+                key,
+                format_decimal(stop_px),
+                format_decimal(qty),
+            )
+        except Exception as exc:  # noqa: BLE001 — 记录失败不影响主链路
+            logger.debug("AutoTrader：记录保本基线失败: %s", exc)
+
+    def sync_protection_breakeven(self, symbol: str) -> tuple[bool, str]:
+        """TP1 成交后，把剩余仓位那条止损抬到保本价（绝不抛异常、绝不开仓）。
+
+        判断全在 pa_agent.trading.breakeven.decide 里（纯逻辑、有单测），
+        这里只负责取交易所的真实状态并执行：持仓 → 基线比对 → 在挂止损 →
+        现价 → 调 place_protections（价位不一致时它自己撤旧重建，已经是
+        保本价时它自己跳过，所以调用是幂等的）。
+
+        失败时会把止损回滚到原来的价位，避免出现「旧止损被撤掉、新止损
+        没挂上」的裸奔窗口。返回 (是否改动, 说明)。
+        """
+        if not self.move_stop_to_breakeven:
+            return False, ""
+        client = self._client()
+        if client is None:
+            return False, ""
+        venue_symbol = self._symbol_for_venue(symbol)
+        if not venue_symbol:
+            return False, ""
+        path = breakeven_rules.default_state_path()
+        try:
+            state = breakeven_rules.load_state(path)
+            ok, _msg, positions = (
+                client.list_positions()
+                if callable(getattr(client, "list_positions", None))
+                else (False, "", [])
+            )
+            if not ok:
+                return False, ""
+            held: dict[str, Any] | None = None
+            side = POSITION_LONG
+            for item in positions or ():
+                if not isinstance(item, dict):
+                    continue
+                if not self._position_matches(str(item.get("symbol") or ""), venue_symbol):
+                    continue
+                if to_float(item.get("size"), 0.0) <= 0:
+                    continue
+                held = item
+                side = normalize_position_side(
+                    str(item.get("position_side") or POSITION_LONG)
+                )
+                break
+            if held is None:
+                # 仓位已经不在：清掉基线，避免下次开仓时把旧记录当成新仓。
+                changed = breakeven_rules.drop_position(state, venue_symbol, POSITION_LONG)
+                changed = (
+                    breakeven_rules.drop_position(state, venue_symbol, POSITION_SHORT)
+                    or changed
+                )
+                if changed:
+                    breakeven_rules.save_state(state, path)
+                return False, ""
+            key = breakeven_rules.state_key(venue_symbol, side)
+            record = state.get(key)
+            if not isinstance(record, dict):
+                return False, ""
+            algo_fn = getattr(client, "list_algo_orders", None)
+            if not callable(algo_fn):
+                # Binance 侧没有条件单查询接口（换 venue 前必修），这里直接跳过。
+                return False, ""
+            algo_ok, _algo_msg, rows = algo_fn(venue_symbol)
+            if not algo_ok:
+                logger.debug("AutoTrader：%s 查在挂条件单失败，跳过保本检查", venue_symbol)
+                return False, ""
+            stop_rows = [
+                r
+                for r in (rows or ())
+                if isinstance(r, dict) and str(r.get("slTriggerPx") or "").strip()
+            ]
+            last_price = 0.0
+            try:
+                last_price = float(client.last_price(venue_symbol))
+            except Exception as exc:  # noqa: BLE001 — 取价失败就当「这一轮先不动」
+                logger.debug("AutoTrader：%s 取现价失败: %s", venue_symbol, exc)
+            decision = breakeven_rules.decide(
+                record,
+                size=to_float(held.get("size"), 0.0),
+                entry_price=to_float(held.get("entry_price"), 0.0),
+                stop_rows=stop_rows,
+                last_price=last_price,
+                tick=self._tick_size(client, venue_symbol),
+            )
+            if str(decision.get("action")) != breakeven_rules.ACTION_MOVE:
+                logger.debug(
+                    "AutoTrader：%s 保本检查不动手（%s）",
+                    venue_symbol,
+                    decision.get("reason"),
+                )
+                return False, ""
+            target_px = to_float(decision.get("target_price"), 0.0)
+            qty = to_float(held.get("size"), 0.0)
+            if target_px <= 0 or qty <= 0:
+                return False, ""
+            old_px = to_float(record.get("stop_price"), 0.0)
+            mode = str(held.get("margin_mode") or "").strip().lower() or None
+            plans = [(PROTECT_STOP_LOSS, target_px, qty, "")]
+            orders = client.place_protections(
+                venue_symbol,
+                position_side=side,
+                plans=plans,
+                market_type=self.market_type,
+                margin_mode=mode,
+                replace_on_mismatch=True,
+            )
+            moved = bool(orders) and bool(orders[0].ok)
+            if moved:
+                record["stop_price"] = target_px
+                record["updated_at"] = time.time()
+                state[key] = record
+                breakeven_rules.save_state(state, path)
+                message = (
+                    f"{venue_symbol} TP1 已成交，止损已移到保本价 "
+                    f"{format_decimal(target_px)}"
+                )
+                logger.info("自动交易：%s", message)
+                return True, message
+            fail_msg = orders[0].message if orders else "没有返回保护单结果"
+            restored = False
+            if old_px > 0:
+                try:
+                    rollback = client.place_protections(
+                        venue_symbol,
+                        position_side=side,
+                        plans=[(PROTECT_STOP_LOSS, old_px, qty, "")],
+                        market_type=self.market_type,
+                        margin_mode=mode,
+                        replace_on_mismatch=True,
+                    )
+                    restored = bool(rollback) and bool(rollback[0].ok)
+                except Exception as exc:  # noqa: BLE001 — 回滚失败要显式告警
+                    logger.warning("自动交易：%s 回滚保本改动异常: %s", venue_symbol, exc)
+            message = (
+                f"{venue_symbol} 保本止损没挂上（{fail_msg}）"
+                + (f"，已回滚到原止损 {format_decimal(old_px)}" if restored else "，请人工核对止损")
+            )
+            logger.warning("自动交易：%s", message)
+            return False, message
+        except Exception as exc:  # noqa: BLE001 — 巡检绝不影响主循环
+            logger.warning("自动交易：保本止损检查失败（%s）: %s", venue_symbol, exc)
+            return False, ""
 
     @staticmethod
     def _looks_like_symbol(neutral: str) -> bool:
@@ -1096,6 +1503,15 @@ class AutoTrader:
                 # 若真有也说明是别的路径挂的，不该在这里撤别人的单。
                 replace_on_mismatch=False,
                 margin_mode=held_margin_mode or None,
+            )
+            # 补偿路径同样要记基线：这一仓是从流水的 protection_plan 补挂的，
+            # 之后 TP1 成交一样要把剩余腿的止损抬到保本。
+            self._remember_breakeven_baseline(
+                venue_symbol=held_symbol,
+                position_side=position_side,
+                entry_price=fill_price,
+                qty=held,
+                plans=tuple_plans,
             )
             total = len(protections)
             ok_count = sum(1 for o in protections if o.ok)
@@ -1751,6 +2167,38 @@ class AutoTrader:
         }
         self._log_record(record)
 
+    def _open_position_symbols(self) -> set[str] | None:
+        """当前持有非零仓位的品种集合（neutral 形式）；查询失败返回 None。
+
+        2026-11-25 新增，给 Gate 5.5 用。返回 None 而不是空集合，是为了让调用方
+        区分「真的没仓位」和「查不到仓位」—— 后者必须拒绝开仓。
+        """
+        client = self._client()
+        if client is None:
+            return None
+        lister = getattr(client, "list_positions", None)
+        if not callable(lister):
+            logger.warning("AutoTrader: %s 客户端没有 list_positions，按未知处理", self.venue)
+            return None
+        try:
+            ok, msg, positions = lister()
+        except Exception as exc:  # noqa: BLE001 — 查询异常不能把开仓流程带崩
+            logger.warning("AutoTrader: 查询持仓异常（%s）", exc)
+            return None
+        if not ok:
+            logger.warning("AutoTrader: 查询持仓失败（%s）", msg)
+            return None
+        held: set[str] = set()
+        for item in positions or ():
+            if not isinstance(item, dict):
+                continue
+            if to_float(item.get("size"), 0.0) == 0.0:
+                continue
+            neutral = self._neutral_symbol(item.get("symbol"))
+            if neutral:
+                held.add(neutral)
+        return held
+
     def _count_today_orders(self) -> int:
         """Count today's executed (non-dry-run) records in the log file.
 
@@ -2005,6 +2453,64 @@ class AutoTrader:
                     )
                 )
 
+            # Gate 3.5 — 禁止逆势做多（2026-12-04）
+            #
+            # 依据 ETHUSDT 1h 439 根两阶段回放的机械执行回测：做多 88 笔合计
+            # -38.8R（胜率 27%），而「顺 bearish 诊断做空」80 笔 +29.7R。方向与
+            # 阶段一诊断不一致的多单是最大的单一亏损来源，所以在开仓前拦掉。
+            # 只拦「做多」：做空方向在回测里整体为正（bearish 空 +29.7R），不在
+            # 此处收紧；neutral 也按逆势处理（neutral 做多 40 笔 -20.9R）。
+            if self.block_counter_trend_long and side == "BUY":
+                _diag = _diagnosis_direction(decision)
+                if _diag != "bullish":
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=(
+                                "counter-trend-long: 逆势做多被禁止"
+                                f"（诊断方向={_diag or '未知'}，仅 bullish 放行）"
+                            ),
+                        )
+                    )
+
+            # Gate 3.6 — 方向一致性（2026-12-04）
+            #
+            # 同一份 439 根回放里，neutral 方向的两格合计 -38.1R（neutral 做多
+            # 40 笔 -20.9R、neutral 做空 56 笔 -17.2R），是 Gate 3.5 之后剩下的
+            # 主要亏损来源；只有「bullish 做多 / bearish 做空」两格合计为正。
+            # 所以开关打开时：neutral 一律不开仓，方向与诊断相反也不开仓；
+            # 读不到诊断方向时 fail-closed 拒绝 —— 方向链路一旦断了，宁可整轮
+            # 不开仓，也不要按「方向未知」去赌。
+            if self.require_direction_consistency:
+                _diag36 = _diagnosis_direction(decision)
+                if _diag36 == "neutral":
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason="direction-inconsistent: 阶段一诊断方向为 neutral，不开仓（require_direction_consistency=True）",
+                        )
+                    )
+                if _diag36 not in ("bearish", "bullish"):
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=f"direction-inconsistent: 读不到有效诊断方向（{_diag36 or '未知'}），不开仓",
+                        )
+                    )
+                if (side == "BUY" and _diag36 != "bullish") or (
+                    side == "SELL" and _diag36 != "bearish"
+                ):
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=f"direction-inconsistent: 下单方向与诊断方向相反（{side} vs {_diag36}），不开仓",
+                        )
+                    )
+
             # Gate 4 — 止损（合约加杠杆时更严格，这里不做任何放宽）
             if self.require_stop_loss and not _has_stop_loss(decision):
                 return finish(
@@ -2027,26 +2533,16 @@ class AutoTrader:
                     if self.market_type == MARKET_FUTURES
                     else POSITION_LONG
                 )
-                _probe_price = self._entry_price(decision, last_price)
-                if _probe_price > 0:
-                    # 只把「给了价但方向矛盾」算错。缺价（决策没给 TP2）
-                    # 不算矛盾 —— 那种情况只会少挂一条腿，不会裸奔，
-                    # 而且 STAGE2 契约里 TP2 本来就是可选的。
-                    _bad = [
-                        f"{protection_label(kind)}: {problem}"
-                        for kind, _px, _q, problem in plan_protections(
-                            position_side=_probe_side,
-                            entry_price=_probe_price,
-                            stop_loss=decision.get(
-                                "stop_loss_price", decision.get("stop_loss")
-                            ),
-                            take_profit_1=decision.get("take_profit_price"),
-                            take_profit_2=decision.get("take_profit_price_2"),
-                            total_qty=1.0,
-                            tp1_fraction=self.tp1_fraction,
-                        )
-                        if problem and to_float(_px, 0.0) > 0
-                    ]
+                _probe_plan = self._entry_price(decision, last_price)
+                if _probe_plan > 0:
+                    _raw_stop = decision.get(
+                        "stop_loss_price", decision.get("stop_loss")
+                    )
+                    _bad = self._protection_problems(
+                        decision,
+                        position_side=_probe_side,
+                        entry_price=_probe_plan,
+                    )
                     if _bad:
                         return finish(
                             AutoTradeOutcome(
@@ -2056,6 +2552,92 @@ class AutoTrader:
                                     "invalid-protection: 止盈止损价位与开仓方向"
                                     "矛盾，开仓后保护单必然挂不上 —— "
                                     + "；".join(_bad)
+                                ),
+                            )
+                        )
+
+                    # 决策本身自洽之后，再看**实际会成交在哪个价**。
+                    # 限价/突破单可能一发出就被现价穿掉（价格早就越过了
+                    # 挂单价），此时止损会翻到成交价的另一侧、必然挂不上
+                    # —— 2026-11-23 那次仓位裸奔 23 分钟就是这么来的。
+                    # 取现价要花一次请求，所以只在「本来就会取价」时取：
+                    # 试运行必须全程离线（绝不碰交易所），价差护栏关掉时
+                    # 也要遵守「不取价」的既有契约 —— 这两种情况交给
+                    # ``_place_protections`` 拿真实成交价兜底。
+                    _probe_live = 0.0
+                    if (
+                        order_type in (ORDER_TYPE_LIMIT, ORDER_TYPE_TRIGGER)
+                        and not self.dry_run
+                        and self.max_price_deviation_pct > 0
+                    ):
+                        _probe_live = self._venue_reference_price(symbol, force=True)
+                    _probe_price = self._expected_fill_price(
+                        order_type, side, _probe_plan, _probe_live
+                    )
+                    if _probe_price > 0 and abs(_probe_price - _probe_plan) > 1e-12:
+                        _reanchored = self._reanchor_stop_price(
+                            position_side=_probe_side,
+                            plan_entry=_probe_plan,
+                            stop_price=_raw_stop,
+                            fill_price=_probe_price,
+                        )
+                        if _reanchored > 0:
+                            logger.warning(
+                                "自动交易：%s 决策价 %s 但预计以 %s 成交 —— "
+                                "止损按原风险距离重锚 %s → %s"
+                                "（否则成交后止损会翻到入场价另一侧，挂不上）",
+                                symbol,
+                                format_decimal(_probe_plan),
+                                format_decimal(_probe_price),
+                                format_decimal(to_float(_raw_stop, 0.0)),
+                                format_decimal(_reanchored),
+                            )
+                            decision = dict(decision)
+                            decision["stop_loss_price"] = _reanchored
+                            decision.pop("stop_loss", None)
+                        _bad = self._protection_problems(
+                            decision,
+                            position_side=_probe_side,
+                            entry_price=_probe_price,
+                        )
+                        if _bad:
+                            return finish(
+                                AutoTradeOutcome(
+                                    executed=False,
+                                    dry_run=self.dry_run,
+                                    reason=(
+                                        "invalid-protection: 按预计成交价 "
+                                        f"{format_decimal(_probe_price)} 重算后"
+                                        "保护单仍然挂不上 —— " + "；".join(_bad)
+                                    ),
+                                )
+                            )
+
+            # Gate 4.6 — 计划盈亏比（2026-11-26 新增）
+            #
+            # 回放 111 条历史决策（2026-11-14~11-26，串行单仓、150 USDT 名义、
+            # 含 0.07% 手续费）显示：盈亏比卡在 1.0 的 60 条整体为负，把它提到
+            # 1.2 后净额由 -5.23 转为 +2.40、回撤由 -14.31 收窄到 -3.88。
+            # 这里只按决策自己给的 TP1/SL 判一次，不看后续成交价 —— 决策开了
+            # 多宽的几何，就按多宽的门槛放行或拦下。
+            # 缺价（没给 TP 或 SL）不算失败：Gate 4 只管止损，TP2 本就可选，
+            # 拿不到目标价时按「无法评估」放行，交给后续保护单逻辑。
+            if self.min_planned_rr > 0:
+                _rr_entry = self._entry_price(decision, last_price)
+                _rr_tp = to_float(decision.get("take_profit_price"), 0.0)
+                _rr_sl = to_float(decision.get("stop_loss_price"), 0.0)
+                _rr_span = abs(_rr_entry - _rr_sl)
+                if _rr_entry > 0 and _rr_tp > 0 and _rr_sl > 0 and _rr_span > 1e-12:
+                    _rr = abs(_rr_tp - _rr_entry) / _rr_span
+                    if _rr + 1e-9 < self.min_planned_rr:
+                        return finish(
+                            AutoTradeOutcome(
+                                executed=False,
+                                dry_run=self.dry_run,
+                                reason=(
+                                    "min-plan-rr: 计划盈亏比 "
+                                    f"{_rr:.2f} 低于 min_planned_rr="
+                                    f"{self.min_planned_rr:g}，不下单"
                                 ),
                             )
                         )
@@ -2086,6 +2668,49 @@ class AutoTrader:
                         reason=f"symbol-not-allowed: {neutral} 不在白名单 {list(self.allowed_symbols)}",
                     )
                 )
+
+            # Gate 5.5 — 同时持仓数量上限（2026-11-25）
+            # max_open_positions 按「有持仓的品种数」计：客户要求 5 个品种最多同时
+            # 挂 5 个仓位。0 = 关闭。试运行必须全程离线、连交易所都不查，所以
+            # dry_run 时直接跳过 —— 否则试运行会因为没有真实凭据而误拒。
+            if self.max_open_positions > 0 and not self.dry_run:
+                held = self._open_position_symbols()
+                if held is None:
+                    # 查询失败按「未知」处理：宁可这一轮不开仓，也不要在一个
+                    # 已经满仓的账户上继续加单。
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=(
+                                "position-check-failed: 查询持仓失败，"
+                                f"按未知处理并拒绝开仓（max_open_positions={self.max_open_positions}）"
+                            ),
+                        )
+                    )
+                if neutral in held:
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=(
+                                f"position-exists: {neutral} 已有持仓，"
+                                f"不再加仓（max_open_positions={self.max_open_positions}）"
+                            ),
+                        )
+                    )
+                if len(held) >= self.max_open_positions:
+                    return finish(
+                        AutoTradeOutcome(
+                            executed=False,
+                            dry_run=self.dry_run,
+                            reason=(
+                                f"position-limit: 已有 {len(held)} 个持仓"
+                                f"（{','.join(sorted(held))}），达到上限 "
+                                f"{self.max_open_positions}"
+                            ),
+                        )
+                    )
 
             # Gate 6 — 当日次数
             today_count = self._count_today_orders()

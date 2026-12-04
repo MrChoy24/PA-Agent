@@ -34,9 +34,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[警告] 日志初始化失败：{exc}", file=sys.stderr)
     _apply_log_level(cfg.log_level)
 
-    from pa_agent.daemon.runner import DaemonRunner
+    # 2026-11-25：单进程多品种。PA_DAEMON_SYMBOL 逗号分隔多个品种时改由
+    # MultiSymbolRunner 调度（每个品种一个 DaemonRunner），单品种保持原路径。
+    multi = len(getattr(cfg, "symbols", ()) or ()) > 1
+    if multi:
+        from pa_agent.daemon.multi_runner import MultiSymbolRunner
 
-    runner = DaemonRunner(cfg)
+        runner = MultiSymbolRunner(cfg)
+        print(f"[启动] 多品种模式：{', '.join(cfg.symbols)}")
+    else:
+        from pa_agent.daemon.runner import DaemonRunner
+
+        runner = DaemonRunner(cfg)
     runner.install_signal_handlers()
 
     if getattr(args, "health_check", False):
@@ -79,6 +88,22 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             if getattr(args, "once", False):
+                if multi:
+                    # 多品种冒烟：每个品种各跑一轮，只要有一个成功就算通过。
+                    any_ran = False
+                    for symbol, outcome in runner.tick_all(force=True):
+                        print(f"[once] {symbol} ran={outcome.ran} reason={outcome.reason}")
+                        decision = outcome.decision or {}
+                        if decision:
+                            print(
+                                f"[once] {symbol} order_type={decision.get('order_type', '—')} "
+                                f"confidence={decision.get('trade_confidence', '—')} "
+                                f"direction={decision.get('direction', '—')}"
+                            )
+                        if outcome.trade_reason:
+                            print(f"[once] {symbol} 自动交易：{outcome.trade_reason}")
+                        any_ran = any_ran or bool(outcome.ran)
+                    return 0 if any_ran else 3
                 outcome = runner.tick(force=True)
                 print(f"[once] ran={outcome.ran} reason={outcome.reason}")
                 if outcome.decision:

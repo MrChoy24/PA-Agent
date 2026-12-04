@@ -186,6 +186,11 @@ class AutoTradeSettings(BaseModel):
     max_notional_usdt: float = 50.0
     #: 每日最多下单次数
     max_daily_orders: int = 10
+    #: 最多同时持有的仓位数量（按「有持仓的品种数」计）；0 = 不限制。
+    #: 2026-11-25 新增：单进程盯多个品种后，``max_daily_orders`` 只数「下过几单」，
+    #: 管不住「同时挂着几个仓」—— 5 个品种各开一单就是 5 个仓位，再加仓更没人拦。
+    #: 只从 settings.json 读，故意不给环境变量通道：这是硬风控，不能靠 .env 关掉。
+    max_open_positions: int = 0
     #: 白名单交易对；留空 = 不限制
     allowed_symbols: list[str] = Field(default_factory=list)
     #: True = 没有止损价就拒绝下单
@@ -205,6 +210,24 @@ class AutoTradeSettings(BaseModel):
     #: 跨所价差保护：行情源与下单所不同时，最新价偏离超过该百分比就跳过本次下单。
     #: 0 = 关闭。默认 0.3%，够躲开真正跑偏的行情，又不影响正常的几美元价差。
     max_price_deviation_pct: float = 0.3
+    #: 计划盈亏比下限 = |止盈价 - 入场价| / |入场价 - 止损价|；低于它拒绝开仓，0 = 关闭。
+    #: 2026-11-26 新增：回放 111 条历史决策（2026-11-14~11-26，串行单仓、150 USDT 名义、
+    #: 含 0.07% 手续费）显示，盈亏比卡在 1.0 的 60 条整体为负，下限提到 1.2 后净额由
+    #: -5.23 转为 +2.40、回撤由 -14.31 收窄到 -3.88。只从 settings.json 读，故意不给
+    #: 环境变量通道：与 min_confidence 同属硬风控，不能靠 .env 关掉。
+    min_planned_rr: float = 0.0
+    #: True = 禁止逆势做多（2026-12-04）。只有阶段一诊断方向为 bullish 时才放行
+    #: 做多，诊断 bearish / neutral / 读不到方向时拒绝做多；做空不受影响。
+    #: 依据 ETHUSDT 1h 439 根两阶段回放（模型 deepseek-v4.1-flash）的机械执行
+    #: 回测：做多 88 笔合计 -38.8R（胜率 27%），顺 bearish 诊断做空 80 笔 +29.7R。
+    #: 默认关闭，避免改变存量部署行为；只从 settings.json 读，不给环境变量通道。
+    block_counter_trend_long: bool = False
+    #: True = 方向一致性硬闸（2026-12-04）：只有「诊断 bullish 做多 / bearish 做空」
+    #: 放行，neutral 一律不开仓，诊断方向读不到也拒绝（fail-closed）。
+    #: 依据同一份 439 根回放：neutral 做多 40 笔 -20.9R、neutral 做空 56 笔 -17.2R，
+    #: 两格合计 -38.1R，是开启 Gate 3.5 之后剩下的主要亏损来源。
+    #: 默认关闭，避免改变存量部署行为；只从 settings.json 读，不给环境变量通道。
+    require_direction_consistency: bool = False
 
     # ── 开仓后的保护单（止损 / TP1 / TP2）────────────────────────────────
     #: True = 开仓成交后立刻把止损与两个止盈价提交给交易所（条件单）。
@@ -216,6 +239,10 @@ class AutoTradeSettings(BaseModel):
     #: 成交价与决策入场价相差超过这个 bps（万分之一）就告警。<=0 关闭。
     #: 只告警不拒单 —— 单已成交，拒单只会让仓位裸奔。
     max_slippage_bps: float = 30.0
+    #: TP1 成交后把剩余腿的止损移到保本价（2026-11-28）。默认开：
+    #: 关掉等于退回「TP1 落袋后剩半仓继续用原始止损」的旧行为 —— 价格从 TP1
+    #: 回落时会把已落袋的利润吐回去（2026-11-27 的 XAU 就是净亏 0.079 的实例）。
+    move_stop_to_breakeven: bool = True
 
 
 class DingTalkSettings(BaseModel):
@@ -239,6 +266,27 @@ class DingTalkSettings(BaseModel):
     msg_type: str = "markdown"
 
 
+class SymbolOverrideSettings(BaseModel):
+    """单品种覆盖（settings.json 顶层 `symbol_overrides`，2026-11-28 第一期）。
+
+    第一期只覆盖「抓 K 线的周期」与「根数」两件事 —— 这两项不需要改 prompt、
+    不需要动 GUI，改完重启容器即按品种生效。交易参数（杠杆/名义/置信度等）
+    仍然全局一份，本模型刻意不收：单品种风控要先有回放证据才谈。
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    #: 该品种使用的 K 线周期（如 "1h"）；空串 = 沿用守护进程全局周期。
+    timeframe: str = ""
+    #: 该品种抓取的 K 线根数；0 = 沿用全局 bar_count。
+    bar_count: int = Field(default=0, ge=0, le=5000)
+
+    @field_validator("timeframe", mode="before")
+    @classmethod
+    def _coerce_timeframe(cls, v: object) -> str:
+        # 统一小写去空白，避免 "1H " 这种写法到下游才被判无效
+        return "" if v is None else str(v).strip().lower()
+
+
 class Settings(BaseModel):
     """Root settings object persisted to config/settings.json."""
     model_config = ConfigDict(extra="ignore")
@@ -255,6 +303,38 @@ class Settings(BaseModel):
     #: 用户手填的备用 AI 提供商，按顺序在派生链之后依次尝试。
     #: 与 provider.fallbacks（运行时派生链）分开存，避免被 ensure_* 重写冲掉。
     ai_backups: list[AIProviderSettings] = Field(default_factory=list)
+    #: 单品种周期/根数覆盖：键是品种（大小写与 -SWAP 等分隔符不敏感），
+    #: 值见 SymbolOverrideSettings。必须是显式字段 —— Settings 的
+    #: extra="ignore" 会把写错位置（例如塞进 general）的键静默吞掉。
+    symbol_overrides: dict[str, SymbolOverrideSettings] = Field(default_factory=dict)
+
+
+def normalize_symbol_key(symbol: str) -> str:
+    """把品种名压成可比较的键：去空白、大写、去 `-SWAP`/`-PERP` 等后缀与分隔符。
+
+    `ETH-USDT-SWAP`、`ethusdt`、`ETH_USDT` 归一后都是 `ETHUSDT`，
+    这样用户不用记住守护进程内部用的是哪一种写法。
+    """
+    text = str(symbol or "").strip().upper()
+    for suffix in ("-SWAP", "-PERP", "-FUTURES", "_SWAP", "_PERP", "-FUTURE"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+            break
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def resolve_symbol_override(
+    settings: "Settings | None", symbol: str
+) -> "SymbolOverrideSettings | None":
+    """按品种取覆盖项；没有配置或 settings 为空时返回 None。"""
+    raw = getattr(settings, "symbol_overrides", None) or {}
+    target = normalize_symbol_key(symbol)
+    if not target:
+        return None
+    for name, item in raw.items():
+        if normalize_symbol_key(name) == target:
+            return item
+    return None
 
 
 def provider_api_key_configured(settings: Settings | None) -> bool:

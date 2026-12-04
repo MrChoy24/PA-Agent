@@ -908,9 +908,10 @@ class MainWindow(QMainWindow):
             worker.failed.disconnect()
         except (TypeError, RuntimeError):
             pass
-        if worker.isRunning():
-            worker.wait(0)
-        worker.deleteLater()
+        # 异步收尾：真停了立刻删，没停就先停车，绝不删正在运行的线程。
+        from pa_agent.util.qt_threads import reap_later
+
+        reap_later(worker, delay_ms=300)
 
     def _cancel_analysis_worker(self, *, join_ms: int = 0) -> None:
         """Cancel the AI worker and invalidate any pending finished callbacks."""
@@ -937,6 +938,10 @@ class MainWindow(QMainWindow):
                 zombies = []
                 self._zombie_workers = zombies
             zombies.append(worker)
+            # 切断与窗口的父子关系：窗口销毁时不会连带析构这个还在跑的线程。
+            from pa_agent.util.qt_threads import park_thread
+
+            park_thread(worker)
         else:
             worker.deleteLater()
 
@@ -976,6 +981,9 @@ class MainWindow(QMainWindow):
                     zombies = []
                     self._zombie_workers = zombies
                 zombies.append(sfw)
+                from pa_agent.util.qt_threads import park_thread
+
+                park_thread(sfw)
                 return
         sfw.deleteLater()
 
@@ -3998,6 +4006,12 @@ class MainWindow(QMainWindow):
                 "max_daily_orders": int(getattr(cfg, "max_daily_orders", 10)),
                 "allowed_symbols": list(getattr(cfg, "allowed_symbols", None) or []),
                 "require_stop_loss": bool(getattr(cfg, "require_stop_loss", True)),
+                # 计划盈亏比下限（2026-11-26）：0 = 关闭，见 auto_trader Gate 4.6
+                "min_planned_rr": float(getattr(cfg, "min_planned_rr", 0.0) or 0.0),
+                # TP1 成交后把剩余腿止损移到保本（2026-11-28）
+                "move_stop_to_breakeven": bool(
+                    getattr(cfg, "move_stop_to_breakeven", True)
+                ),
                 # 下单参数条（2026-11 新增）：市场类型 / 保证金 / 杠杆 / 订单类型 / 保证金模式
                 "market_type": str(getattr(cfg, "market_type", "spot") or "spot"),
                 "margin_per_trade_usdt": float(
@@ -4162,7 +4176,22 @@ class MainWindow(QMainWindow):
             self._stop_symbol_warmup_workers()
         except RuntimeError as exc:
             logger.debug("Shutdown cleanup skipped: %s", exc)
+        # 兜底：连同 AI 侧栏、对话面板里的线程一起收，避免父对象销毁时连带析构。
+        self._sweep_child_threads()
         super().closeEvent(event)
+
+    def _sweep_child_threads(self) -> None:
+        """关闭前清扫本窗口树下所有仍在运行的线程。"""
+        from pa_agent.util.qt_threads import stop_thread
+
+        try:
+            threads = list(self.findChildren(QThread))
+        except RuntimeError:
+            return
+        for thread in threads:
+            stop_thread(
+                thread, timeout_ms=_WORKER_JOIN_TIMEOUT_MS, reason="close sweep"
+            )
 
     def showEvent(self, event: QShowEvent | None) -> None:
         """On first show, prompt for API Key when missing."""

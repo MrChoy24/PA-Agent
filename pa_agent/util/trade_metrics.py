@@ -93,7 +93,16 @@ def format_estimated_win_rate_reasoning(decision: dict[str, Any]) -> str:
 # Lower cap: reward must be at least equal to risk (1:1) for any stance.
 MIN_RISK_REWARD_RATIO = 1.0
 # Upper cap on TP1 reward:risk — enforced by widening stop, not by shrinking TP1.
-MAX_TP1_RISK_REWARD_RATIO = 1.0
+#
+# 2026-11-24（用户 m26754 批准，方案 C）：上限从 1.0 抬到 3.0。
+# 原值 1.0 意味着「TP1 的距离就是止损距离」——模型按结构给出的止损会被程序
+# 无条件往外撑，撑的倍数正好等于模型自己的 RR（157 条真实决策：中位 1.73 倍、
+# p90 4.33 倍、最大 10.36 倍），94% 的单都被改写过。16 笔真实成交的 1m K 线回放：
+# 上限 1.0 时每笔期望 −0.338 U，抬到 3.0 后 −0.121 U（合计 −5.41 U → −1.93 U），
+# 且交易者方程通过率从 53/60 升到 60/60。抬到 3.0 保留「RR 离谱时仍兜底扩 stop」
+# 的下限（风险距离不会小于 TP1 距离的 1/3），比完全放开（None）少 4 条极紧止损。
+# 复盘基准与回滚文件：archive/RR上限-C方案-2026-11-24/（一个月后重跑对比）。
+MAX_TP1_RISK_REWARD_RATIO = 3.0
 
 
 def min_risk_reward_ratio(decision_stance: str | None = None) -> float:

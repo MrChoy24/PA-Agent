@@ -2301,3 +2301,148 @@ def test_position_mode_is_re_read_after_a_transient_failure() -> None:
 
     assert client._is_long_short_mode() is True
     assert calls == [False, True]
+
+
+# ── 8. 限价单被现价穿掉时的止损重锚（2026-11-23 裸奔事故） ──────────────────
+#
+# 事故现场：决策价 1723.58、止损 1720.08，价格其实已经跌到 1719.69 ——
+# 限价买单发出瞬间就以 1719.69 成交，止损在交易所眼里翻到了入场价上方，
+# attachAlgoOrds 被拒；成交后本地几何校验又把它判成「触发价没有低于入场价」
+# 直接丢弃，仓位上只剩两条止盈，向下没有任何东西接住。
+#
+# 下面四个用例锁死修复后的行为：决策自洽 → 按预计成交价重锚止损 → 照常挂出。
+
+
+class _OvertakenClient(_FakeClient):
+    """限价买单被现价穿掉：现价与成交价都低于决策价的另一侧。"""
+
+    def __init__(self, *, live_price: float, fill_price: float) -> None:
+        super().__init__()
+        self.live_price = live_price
+        self.fill_price = fill_price
+
+    def last_price(self, symbol: str) -> float:
+        return self.live_price
+
+    def place_order(
+        self, symbol: str, side: str, order_type: str, **kwargs: Any
+    ) -> TradeResult:
+        self.orders.append(
+            {"symbol": symbol, "side": side, "order_type": order_type, **kwargs}
+        )
+        return TradeResult(
+            ok=True,
+            venue="binance",
+            order_id="ENTRY-1",
+            symbol=symbol,
+            side=side,
+            order_type=order_type,
+            qty=0.04,
+            price=self.fill_price,
+            message="ok",
+            market_type="futures",
+            leverage=10,
+        )
+
+    def list_positions(self) -> list[dict[str, Any]]:
+        return []
+
+
+def test_reanchor_keeps_the_original_risk_distance() -> None:
+    """保距离不保绝对价：事故参数 1723.58 / 1720.08 / 1719.69 → 1716.19。"""
+    moved = AutoTrader._reanchor_stop_price(
+        position_side="long",
+        plan_entry=1723.58,
+        stop_price=1720.08,
+        fill_price=1719.69,
+    )
+    assert moved == pytest.approx(1716.19)
+
+    short = AutoTrader._reanchor_stop_price(
+        position_side="short",
+        plan_entry=1723.58,
+        stop_price=1730.0,
+        fill_price=1732.0,
+    )
+    assert short == pytest.approx(1738.42)
+
+    # 缺价、风险距离为 0 —— 一律返回 0，让调用方保留原值。
+    assert AutoTrader._reanchor_stop_price(
+        position_side="long", plan_entry=0.0, stop_price=1990.0, fill_price=1985.0
+    ) == 0.0
+    assert AutoTrader._reanchor_stop_price(
+        position_side="long", plan_entry=2000.0, stop_price=2000.0, fill_price=1985.0
+    ) == 0.0
+
+
+def test_expected_fill_price_uses_the_limit_price_while_still_waiting() -> None:
+    trader = AutoTrader(_opts(Path("unused.log")), venue="okx")
+
+    # 价格还没到：做多挂 2000、现价 2005 → 真的在等回踩，成交价≈挂单价。
+    assert trader._expected_fill_price("LIMIT", "BUY", 2000.0, 2005.0) == 2000.0
+    # 价格已经穿过：现价 1985 → 一发出就以现价成交。
+    assert trader._expected_fill_price("LIMIT", "BUY", 2000.0, 1985.0) == 1985.0
+    # 做空镜像。
+    assert trader._expected_fill_price("LIMIT", "SELL", 2000.0, 1995.0) == 2000.0
+    assert trader._expected_fill_price("LIMIT", "SELL", 2000.0, 2008.0) == 2008.0
+    # 突破单一定是等触发，成交价按挂单价校验。
+    assert trader._expected_fill_price("TRIGGER", "BUY", 2000.0, 1985.0) == 2000.0
+    # 市价单的成交价就是现价。
+    assert trader._expected_fill_price("MARKET", "BUY", 2000.0, 1985.0) == 1985.0
+    # 取不到现价 —— 退回挂单价，与改动前完全一致。
+    assert trader._expected_fill_price("LIMIT", "BUY", 2000.0, 0.0) == 2000.0
+
+
+def test_limit_order_overtaken_by_price_reanchors_stop_before_entry(
+    log_path: Path,
+) -> None:
+    """决策价 2000 / 止损 1990 / 现价 1985 → 止损重锚到 1975 并照常挂出。"""
+    trader = AutoTrader(_opts(log_path), venue="okx")
+    client = _OvertakenClient(live_price=1985.0, fill_price=1985.0)
+    trader._trader = client
+
+    out = trader.evaluate(
+        _decision(), symbol="ETHUSDT", timeframe="15m", last_price=2000.0
+    )
+
+    assert out.executed is True, out.reason
+    assert len(client.protections) == 1
+    plans = client.protections[-1]["plans"]
+    stop = next(plan for plan in plans if plan[0] == PROTECT_STOP_LOSS)
+    assert stop[1] == pytest.approx(1975.0), "止损必须按原风险距离 10.0 重锚"
+    assert stop[3] == "", "重锚后止损腿必须可挂"
+    assert all(plan[3] == "" for plan in plans), "三条腿都必须挂得出去"
+
+    # 止盈不该被重锚连累。
+    tps = {plan[0]: plan[1] for plan in plans if plan[0] != PROTECT_STOP_LOSS}
+    assert tps == {
+        PROTECT_TAKE_PROFIT_1: pytest.approx(2010.0),
+        PROTECT_TAKE_PROFIT_2: pytest.approx(2020.0),
+    }
+
+
+def test_place_protections_rescues_a_stop_left_on_the_wrong_side(
+    log_path: Path,
+) -> None:
+    """第二道兜底：Gate 4.5 没算准时，成交后也必须把止损挂出去，绝不留裸奔仓。"""
+    trader = AutoTrader(_opts(log_path), venue="okx")
+    client = _FakeClient()
+    trader._trader = client
+
+    orders = trader._place_protections(
+        client,
+        venue_symbol="ETH-USDT-SWAP",
+        decision=_decision(),  # 止损 1990，在成交价 1985 的上方 —— 已翻到错误一侧
+        position_side="long",
+        entry_price=1985.0,
+        qty=0.04,
+    )
+
+    assert [order.kind for order in orders] == [
+        PROTECT_STOP_LOSS,
+        PROTECT_TAKE_PROFIT_1,
+        PROTECT_TAKE_PROFIT_2,
+    ]
+    assert all(order.ok for order in orders), [o.message for o in orders]
+    stop = next(order for order in orders if order.kind == PROTECT_STOP_LOSS)
+    assert stop.trigger_price == pytest.approx(1975.0)

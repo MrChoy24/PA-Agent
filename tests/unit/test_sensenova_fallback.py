@@ -523,9 +523,15 @@ def test_preferred_order_is_sorted_by_chinese_thinking_share() -> None:
         _REASONING_CJK_SHARE_KILO,
     )
 
-    shares = [_REASONING_CJK_SHARE_KILO[m] for m in _PREFERRED_KILO]
+    # 2026-12-01：particle-1 上游 429 频繁（3 次里 2 次），super-vl 3/3 稳定，
+    # 用户同意把 super-vl 提到第一位；除此之外仍严格按中文占比降序。
+    assert _PREFERRED_KILO[:2] == (
+        "nvidia/nemotron-3.5-super-vl:free",
+        "particle-ai/particle-1:free",
+    ), f"availability override changed: {_PREFERRED_KILO[:2]}"
+    shares = [_REASONING_CJK_SHARE_KILO[m] for m in _PREFERRED_KILO[1:]]
     assert shares == sorted(shares, reverse=True), (
-        f"_PREFERRED_KILO must be sorted by Chinese share desc: "
+        f"_PREFERRED_KILO must be sorted by Chinese share desc after the override: "
         f"{list(zip(_PREFERRED_KILO, shares))}"
     )
     # Every preferred route must have a measured share, or the key is incomplete.

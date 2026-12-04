@@ -358,6 +358,9 @@ class TwoStageOrchestrator:
         # It must never be written back into settings.provider, otherwise the
         # user's saved configuration would silently turn into the fallback model.
         self._active_provider: Any | None = None
+        #: 最近一次真正生效的通道（跨 submit 保留）。切到备用后靠它在下一轮判断
+        #: 「主通道是否已恢复」：主通道健康就拨回去，仍在冷却才继续用备用。
+        self._last_provider: Any | None = None
         # Set by _stream_chat_resilient when the spare channel rescued a stage,
         # so the stage can attach the fallback trace to the reply it returns.
         self._pending_free_meta: dict[str, Any] | None = None
@@ -410,6 +413,45 @@ class TwoStageOrchestrator:
             return self._active_provider
         return getattr(self._settings, "provider", None)
 
+    def _restore_provider_for_new_run(self) -> None:
+        """每一轮分析的起点：尽量把客户端拨回 settings 里的主通道（D3）。
+
+        旧实现只在 submit 开头把 _active_provider 置 None，进程内客户端却仍是上一次
+        降级到的那条备用通道 —— 一次流式中断之后，主通道早已恢复也仍然连续多轮跑在
+        备用上（2026-11-25 实测 4 轮、每轮 180-187 s），直到重启容器才复位。
+        现在按 fallback_health 的冷却表决定：主通道不在冷却期就拨回去；主通道刚
+        失败过，才保留上一次成功用过的备用，避免每轮都白撞一次挂掉的通道。
+        """
+        if self._settings is None:
+            return
+        primary = getattr(self._settings, "provider", None)
+        if primary is None:
+            return
+        target = primary
+        try:
+            from pa_agent.ai import fallback_health
+
+            if fallback_health.is_cooling(primary):
+                last = getattr(self, "_last_provider", None)
+                if last is not None and not fallback_health.is_cooling(last):
+                    target = last
+        except Exception as exc:  # noqa: BLE001 - 健康表故障不能影响分析
+            logger.debug("provider restore: health lookup failed: %s", exc)
+        try:
+            self._client.update_provider(target)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("provider restore failed: %s", exc)
+            return
+        self._last_provider = target
+        same_gateway = (
+            str(getattr(target, "base_url", "") or "").strip()
+            == str(getattr(primary, "base_url", "") or "").strip()
+        )
+        # 回到主通道时 _active_provider 归 None（_provider() 自然会用 settings）；
+        # 继续用备用时挂上去，并让校验按跨网关规则放宽（与降级时同一口径）。
+        self._active_provider = None if target is primary else target
+        self._on_fallback_provider = not same_gateway
+
     def _validation_settings(self) -> Any:
         if self._settings is not None and hasattr(self._settings, "validation"):
             return self._settings.validation
@@ -457,6 +499,10 @@ class TwoStageOrchestrator:
         """
         # ── Step 0: 本次分析使用的候选（不修改用户在设置里填的模型）──
         self._active_provider = None
+        # 每轮起点回到主通道（D3）：旧实现只清 _active_provider，客户端仍停在
+        # 上一次降级到的那条备用上，主通道恢复了也不回去。
+        self._on_fallback_provider = False
+        self._restore_provider_for_new_run()
         try:
             from pa_agent.ai.model_trace import reset as _trace_reset
 
@@ -467,8 +513,8 @@ class TwoStageOrchestrator:
 
         # ── Step 1: Build partial record ──────────────────────────────────────
         record = _build_empty_record(frame, self._settings)
-        # Every analysis starts from the user's configured provider again.
-        self._on_fallback_provider = False
+        # 复位已在 Step 0 的 _restore_provider_for_new_run() 之前做完：
+        # 这里再写一次 _on_fallback_provider=False 会把「继续用备用」的标记抹掉。
         # Clear stale free-fallback traces from a previous submit on this instance.
         self._last_sensenova_fallback_failure = None  # type: ignore[attr-defined]
         self._pending_free_meta = None
@@ -1687,6 +1733,7 @@ class TwoStageOrchestrator:
                         "ok": a.ok,
                         "error": a.error,
                         "latency_ms": round(a.latency_ms, 1),
+                        "http_status": a.http_status,
                     }
                     for a in outcome.attempts
                 ],
@@ -2080,6 +2127,8 @@ class TwoStageOrchestrator:
                 continue
             previous_provider = self._active_provider
             self._active_provider = cand
+            # 记住这一条：下一轮 submit 靠它判断「主通道恢复没有、要不要回主」。
+            self._last_provider = cand
             # 换上去之后先假定可用：真跑挂了会在下一轮再次 mark_failed。
             # 这样一条已恢复的通道能立刻回到链路前部。
             from pa_agent.ai import fallback_health

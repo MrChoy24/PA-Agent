@@ -97,7 +97,11 @@ def test_orchestrator_uses_glm_fallback_on_auth_failure(monkeypatch):
     assert o._provider().model == GLM_MODEL
     assert record.stage2_decision["trace_source"] == "local_rules"  # lite contract engaged
     assert client.stream_chat.call_count == 2
-    client.update_provider.assert_called_once()
+    # 2026-11-27 起每轮 submit 开头先把客户端拨回主通道（修「切备用后不回主」），
+    # 所以这里会有两次 update_provider：先回主，401 后再切 GLM。
+    assert client.update_provider.call_count == 2
+    assert client.update_provider.call_args_list[0].args[0].model == "deepseek-v4-flash"
+    assert client.update_provider.call_args_list[-1].args[0].model == GLM_MODEL
 def test_rotated_key_overwrites_stale_chain_entry():
     """换了 Key 必须覆盖备用链里的旧副本。
 

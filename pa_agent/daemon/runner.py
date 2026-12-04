@@ -84,8 +84,26 @@ class AnalysisOutcome:
 class DaemonRunner:
     """Owns the poll loop and the analysis pipeline for one symbol/timeframe."""
 
-    def __init__(self, config: DaemonConfig) -> None:
+    def __init__(
+        self,
+        config: DaemonConfig,
+        *,
+        state_path: Any = None,
+        heartbeat_enabled: bool = True,
+        position_watch: bool = True,
+    ) -> None:
         self._cfg = config
+        #: 多品种模式下每个 Runner 必须写自己的状态文件，否则「最后一根已分析
+        #: K 线」会互相覆盖 —— BTC 分析完把 ETH 的时间戳冲掉，ETH 下一轮又
+        #: 重复分析同一根 K 线。None = 沿用模块常量（单品种的默认行为）。
+        self._state_path = Path(state_path) if state_path else None
+        #: 多品种模式心跳由 MultiSymbolRunner 统一写一份，各 Runner 不再各写，
+        #: 否则 5 个线程抢同一个心跳文件，健康检查会看到乱跳的 rounds。
+        self._heartbeat_enabled = bool(heartbeat_enabled)
+        #: 持仓快照（position_watch）是「整账户」视角、不分品种。多品种模式下
+        #: 若每个 Runner 各比对一次，同一笔成交会被 5 个品种各报一遍（2026-11-25
+        #: 实盘前发现）。所以子 Runner 一律关闭，由 MultiSymbolRunner 统一跑一次。
+        self._position_watch_enabled = bool(position_watch)
         self._stop = threading.Event()
         self._source: Any = None
         self._orchestrator: Any = None
@@ -108,6 +126,10 @@ class DaemonRunner:
         self._auto_trader_key: Any = None
         #: 上次做「待触发补偿」检查的时间（monotonic 秒）。
         self._resume_checked_at: float = 0.0
+        #: 上次做「有持仓但零保护单」巡检的时间（monotonic 秒，整账户一轮一次）。
+        self._protection_audit_at: float = 0.0
+        # TP1 保本止损上一次检查的 monotonic 时刻（节流用）
+        self._breakeven_checked_at: float = 0.0
         #: 上次看到的 settings.json 修改时间（热重载用）。
         self._settings_mtime: float = self._current_mtime()
         #: 命令行 --dry-run-trade 的强制项（2026-11-17 审计 P0-2）。
@@ -269,7 +291,13 @@ class DaemonRunner:
     # ── 本地状态（重启后必须延续的少量状态） ────────────────────────────────
 
     def _state_file(self) -> Path:
-        """本地状态文件路径（模块级常量；测试 monkeypatch 它即可换目录）。"""
+        """本地状态文件路径（模块级常量；测试 monkeypatch 它即可换目录）。
+
+        多品种模式下由构造参数 ``state_path`` 指定每品种独立文件。
+        """
+        state_path = getattr(self, "_state_path", None)
+        if state_path is not None:
+            return Path(state_path)
         return Path(DAEMON_STATE_PATH)
 
     def _load_state_bar_ts(self) -> float | None:
@@ -286,6 +314,18 @@ class DaemonRunner:
             return None
         if not isinstance(raw, dict):
             return None
+        # 2026-11-28 单品种周期覆盖：状态文件记了周期，周期一变旧的
+        # 「最后一根已分析 K 线」就不可比（30m 的 ts 比 4h 的边界新，
+        # 会一直跳过 4h 的分析）。缺字段的旧文件按兼容处理、照常使用。
+        stored_tf = str(raw.get("timeframe") or "").strip().lower()
+        current_tf = str(getattr(self._cfg, "timeframe", "") or "").strip().lower()
+        if stored_tf and current_tf and stored_tf != current_tf:
+            logger.info(
+                "状态文件记录的周期 %s 与当前 %s 不同，忽略旧的已分析时间戳",
+                stored_tf,
+                current_tf,
+            )
+            return None
         try:
             ts = float(raw.get("last_analyzed_bar_ts"))
         except (TypeError, ValueError):
@@ -301,6 +341,9 @@ class DaemonRunner:
         path = self._state_file()
         payload = {
             "last_analyzed_bar_ts": self._last_analyzed_bar_ts,
+            # 周期必须落盘：只存 ts 的话，把某品种从 30m 改成 4h 后
+            # 旧 ts 更新，恢复后会一直跳过这根 4h K 线。
+            "timeframe": str(getattr(self._cfg, "timeframe", "") or "").strip().lower(),
             "updated_at": int(time.time()),
         }
         tmp = path.with_name(path.name + ".tmp")
@@ -413,6 +456,8 @@ class DaemonRunner:
         「代理握手超时」会把容器判成 unhealthy，而进程其实活得好好的。
         线程是 daemon：主循环退出时随进程一起收掉，不会拖住 docker stop。
         """
+        if not getattr(self, "_heartbeat_enabled", True):
+            return
         if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
             return
         from pa_agent.daemon.heartbeat import write_heartbeat
@@ -514,6 +559,10 @@ class DaemonRunner:
         self._stop_heartbeat()
         logger.info("守护进程已停止（共轮询 %d 次，分析 %d 次）", self._rounds, self._analyses)
 
+    def prune_pending_records(self) -> None:
+        """多品种调度器用：让每个品种各自按节流（1 小时）清理一次 records/pending。"""
+        self._prune_pending_records()
+
     def _prune_pending_records(self) -> None:
         """按保留期清理 records/pending（间隔见 ``RECORDS_PRUNE_INTERVAL_S``）。
 
@@ -584,6 +633,9 @@ class DaemonRunner:
         # 每轮先看一眼「上一条待触发的计划委托有没有成交」，成交了就补挂
         # 止损/TP1/TP2 —— 这是唯一能保证「分析逻辑完全没跑也能补上保护单」的点。
         self._resume_pending_trigger()
+        # TP1 保本止损（2026-11-28）：TP1 成交后剩余腿的止损要抬到保本价。
+        # 放在补挂之后 —— 刚补挂上去的止损才是这一轮的判断依据。
+        self._sync_breakeven_stop()
         # 持仓变化监控（2026-11-22）：仓位建立之后，止盈/止损在交易所侧触发是
         # 完全不可见的（不写流水、不推钉钉，定时停机窗口更是看不到）。这里按
         # 节流比对一次持仓快照，把变化补成事件。
@@ -723,6 +775,13 @@ class DaemonRunner:
             else "",
         )
 
+        # 分析进度旁路（B 层，默认关闭）：只挂回调，落盘在后台线程，永不影响主链路。
+        from pa_agent.util.progress_sink import begin_round
+
+        progress = begin_round(
+            symbol=cfg.symbol, timeframe=cfg.timeframe, bars=len(frame.bars)
+        )
+
         def _on_event(event: OrchestratorEvent) -> None:
             logger.debug("orchestrator event: %s", event.name)
 
@@ -732,10 +791,15 @@ class DaemonRunner:
                 frame,
                 cancel_token,
                 _on_event,
+                on_stage1_reasoning=progress.stage("stage1"),
+                on_stage2_reasoning=progress.stage("stage2"),
+                on_stage1_content=progress.content("stage1"),
+                on_stage2_content=progress.content("stage2"),
                 previous_record=previous_record,
                 incremental_new_bar_count=incremental_new_bar_count,
             )
         except Exception as exc:  # noqa: BLE001 - 取消要单独处理，其余照常上报
+            progress.close(state="error")
             from pa_agent.ai.deepseek_client import CancelledError
             from pa_agent.ai.sensenova_fallback import is_cancel_or_interrupt
 
@@ -751,6 +815,7 @@ class DaemonRunner:
             raise
         finally:
             self._cancel_token = None
+            progress.close(state="ok")
 
         self._analyses += 1
         self._last_analysis_monotonic = time.monotonic()
@@ -918,8 +983,16 @@ class DaemonRunner:
                 "min_confidence": int(getattr(cfg, "min_confidence", 60)),
                 "max_notional_usdt": float(getattr(cfg, "max_notional_usdt", 50.0)),
                 "max_daily_orders": int(getattr(cfg, "max_daily_orders", 10)),
+                # 同时持仓上限（2026-11-25）：0 = 不限制，见 auto_trader Gate 5.5
+                "max_open_positions": int(getattr(cfg, "max_open_positions", 0) or 0),
                 "allowed_symbols": list(getattr(cfg, "allowed_symbols", None) or []),
                 "require_stop_loss": bool(getattr(cfg, "require_stop_loss", True)),
+                # 计划盈亏比下限（2026-11-26）：0 = 关闭，见 auto_trader Gate 4.6
+                "min_planned_rr": float(getattr(cfg, "min_planned_rr", 0.0) or 0.0),
+                # TP1 成交后把剩余腿止损移到保本（2026-11-28）
+                "move_stop_to_breakeven": bool(
+                    getattr(cfg, "move_stop_to_breakeven", True)
+                ),
                 # 下单参数（与桌面版「下单参数条」共用同一份 settings）
                 "market_type": str(getattr(cfg, "market_type", "spot") or "spot"),
                 "margin_per_trade_usdt": float(
@@ -1206,6 +1279,17 @@ class DaemonRunner:
     # ── 持仓变化监控（2026-11-22）────────────────────────────────────────────
 
     def _watch_positions(self) -> None:
+        """每轮 tick 的入口：多品种模式下子 Runner 关闭比对（整账户一轮只比一次）。"""
+        if not getattr(self, "_position_watch_enabled", True):
+            return
+        self._watch_positions_impl()
+        self._audit_protections_impl()
+
+    def watch_positions(self) -> None:
+        """公开入口：整账户比对一次（多品种调度器用，忽略子 Runner 的开关）。"""
+        self._watch_positions_impl()
+
+    def _watch_positions_impl(self) -> None:
         """比对持仓快照，把交易所侧的止盈/止损成交变成可见事件（绝不抛异常）。
 
         守护进程原来只盯自己挂出但还没成交的委托：仓位建立之后，TP/SL 在交易所
@@ -1298,6 +1382,137 @@ class DaemonRunner:
             )
         except Exception as exc:  # noqa: BLE001 - 推送失败不影响主循环
             logger.warning("持仓变化推送异常（忽略）：%s", exc)
+
+    # ── 仓位保护巡检（2026-11-27）──────────────────────────────────────────
+
+    # ── TP1 后保本止损（2026-11-28）─────────────────────────────────────────
+
+    def sync_breakeven_stop(self) -> tuple[bool, str]:
+        """公开入口：TP1 已成交的剩余仓位把止损抬到保本价（绝不抛异常）。"""
+        return self._sync_breakeven_stop()
+
+    def _sync_breakeven_stop(self) -> tuple[bool, str]:
+        """每轮检查一次「这段持仓是否已经部分止盈」。
+
+        判断与执行都在 AutoTrader.sync_protection_breakeven（查持仓、比对基线、
+        按 tick 对齐保本价、撤旧止损重挂），Runner 只负责节流与日志。
+        """
+        try:
+            from pa_agent.trading import breakeven as breakeven_rules
+
+            interval = breakeven_rules.breakeven_interval_s()
+            if interval <= 0:
+                return False, ""
+            now = time.monotonic()
+            if (
+                self._breakeven_checked_at
+                and now - self._breakeven_checked_at < interval
+            ):
+                return False, ""
+            trader = self._auto_trader(require_enabled=False)
+            if trader is None or not getattr(trader, "enabled", False):
+                return False, ""
+            self._breakeven_checked_at = now
+            moved, message = trader.sync_protection_breakeven(self._cfg.symbol)
+            if message:
+                if moved:
+                    logger.info("保本止损：%s", message)
+                else:
+                    logger.warning("保本止损：%s", message)
+            return moved, message
+        except Exception as exc:  # noqa: BLE001 — 巡检有问题也不能拖垮主循环
+            logger.warning("保本止损检查失败（不阻塞主循环）: %s", exc)
+            return False, ""
+
+    def audit_protections(self) -> None:
+        """公开入口：有持仓但零保护单的只读巡检（多品种调度器统一调用一次）。"""
+        self._audit_protections_impl()
+
+    def _audit_protections_impl(self) -> None:
+        """有持仓却没有任何止损条件单时告警（绝不抛异常、绝不下单）。
+
+        补偿链路重试耗尽（gave-up）之后就再也不会回头复查，容器重启更不会 ——
+        仓位会一直裸着而没有任何信号（2026-11-26 在一台客户机上实测到这条完整
+        链路）。这里只读持仓 + 在挂条件单，按「品种:方向」去重（默认 1 小时）
+        推一次钉钉提醒人工处置，**不替用户补挂**。
+        """
+        try:
+            from pa_agent.daemon import protection_audit as audit
+
+            interval = audit.audit_interval_s()
+            if interval <= 0:
+                return
+            now = time.monotonic()
+            if self._protection_audit_at and now - self._protection_audit_at < interval:
+                return
+            self._protection_audit_at = now
+
+            trader = self._auto_trader(require_enabled=False)
+            if trader is None:
+                return
+            client_getter = getattr(trader, "_client", None)
+            if not callable(client_getter):
+                return
+            client = client_getter()
+            lister = getattr(client, "list_positions", None)
+            if not callable(lister):
+                return
+            ok, message, positions = lister()
+            if not ok:
+                logger.debug("仓位保护巡检：查询持仓失败（%s）", message)
+                return
+            algo_query = getattr(client, "list_algo_orders", None)
+            if not callable(algo_query):
+                return
+            algo_by_symbol: dict[str, object] = {}
+            for pos in positions or []:
+                if not isinstance(pos, dict):
+                    continue
+                symbol = str(pos.get("symbol") or "").strip()
+                if not symbol or symbol in algo_by_symbol:
+                    continue
+                try:
+                    qok, _qmsg, rows = algo_query(symbol)
+                except Exception as exc:  # noqa: BLE001 - 单个品种查询失败不拖累其余
+                    logger.debug("仓位保护巡检：%s 条件单查询异常（%s）", symbol, exc)
+                    algo_by_symbol[symbol] = None
+                    continue
+                # 查询失败记 None：unprotected_positions 会跳过该品种，不误报。
+                algo_by_symbol[symbol] = rows if qok else None
+
+            findings = audit.unprotected_positions(positions, algo_by_symbol)
+            if not findings:
+                return
+            for item in findings:
+                logger.warning(
+                    "仓位保护巡检：%s %s %s 张没有任何止损单（均价 %s）",
+                    item.get("symbol"),
+                    item.get("position_side"),
+                    item.get("contracts"),
+                    item.get("entry_price"),
+                )
+            state = audit.load_state()
+            moment = time.time()
+            due = [it for it in findings if audit.should_alert(it, state, now=moment)]
+            if not due:
+                return
+            from datetime import datetime
+
+            ts_text = datetime.now().astimezone().isoformat(timespec="seconds")
+            title, body = audit.format_alert(due, ts_text=ts_text)
+            try:
+                from pa_agent.notify import dingtalk_notifier
+
+                dingtalk_notifier.send_markdown(
+                    title, body, settings=self._cfg.settings, order=False
+                )
+            except Exception as exc:  # noqa: BLE001 - 推送失败不影响主循环
+                logger.warning("仓位保护巡检推送异常（忽略）：%s", exc)
+            for item in due:
+                state[audit.finding_key(item)] = moment
+            audit.save_state(state)
+        except Exception as exc:  # noqa: BLE001 - 巡检失败不能拖垮主循环
+            logger.warning("仓位保护巡检异常（忽略）：%s", exc)
 
     # ── health ───────────────────────────────────────────────────────────────
 

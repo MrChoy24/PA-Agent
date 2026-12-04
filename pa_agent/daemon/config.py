@@ -34,8 +34,26 @@ DEFAULT_TIMEFRAME = "15m"
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
+#: 单进程最多同时盯多少个品种。客户机 4G 内存，每个品种一条行情连接 +
+#: 一轮两阶段 AI 分析，8 个已经是上限，再多会把机器打爆。
+_MAX_SYMBOLS = 8
+
+
 class ConfigError(RuntimeError):
     """Raised when the daemon cannot start with the given configuration."""
+
+
+def _split_symbols(raw: Any) -> tuple[str, ...]:
+    """把 PA_DAEMON_SYMBOL 的原始值拆成品种列表（去重、去空格、大写）。
+
+    2026-11-25：单进程多品种。空值回落到 DEFAULT_SYMBOL，保证 symbols 永远非空。
+    """
+    items = tuple(
+        dict.fromkeys(
+            text for text in (s.strip().upper() for s in str(raw or "").split(",")) if text
+        )
+    )
+    return items or (DEFAULT_SYMBOL,)
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -300,6 +318,10 @@ def apply_auto_trade_env_overrides(settings: Settings) -> list[str]:
     instead of silently loosening risk controls.
 
     Hard safety ceilings are **not** overridable from the environment
+    (``min_confidence``, ``min_planned_rr``, ``move_stop_to_breakeven``,
+    ``require_stop_loss``, ``allowed_symbols``, ``max_price_deviation_pct``):
+    those are the last line of defence, and a typo in ``.env`` must not be able
+    to disable them.
     (``min_confidence``, ``max_daily_orders``, ``require_stop_loss``,
     ``allowed_symbols``, ``max_price_deviation_pct``): those are the last
     line of defence, and a typo in ``.env`` must not be able to disable them.
@@ -454,6 +476,9 @@ class DaemonConfig:
     settings_path: Path
 
     symbol: str = DEFAULT_SYMBOL
+    #: 一次盯多个品种时的完整列表（``PA_DAEMON_SYMBOL=BTCUSDT,ETHUSDT,...``）。
+    #: ``symbol`` 始终保持向后兼容：它等于列表里的第一个品种。
+    symbols: tuple[str, ...] = ()
     timeframe: str = DEFAULT_TIMEFRAME
     data_source: str = ""
     bar_count: int = 100
@@ -537,6 +562,11 @@ class DaemonConfig:
                 DEFAULT_SYMBOL,
             )
         )
+        # 2026-11-25：单进程多品种。PA_DAEMON_SYMBOL 允许逗号分隔（比如
+        # BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XAUTUSDT），symbol 保留第一个做向后
+        # 兼容（日志、单品种路径、旧测试都还认它），完整列表放 symbols。
+        symbols = _split_symbols(symbol)
+        symbol = symbols[0]
         timeframe = str(
             _pick(
                 "timeframe",
@@ -550,6 +580,7 @@ class DaemonConfig:
             settings=settings,
             settings_path=path,
             symbol=symbol,
+            symbols=symbols,
             timeframe=timeframe,
             data_source=data_source,
             bar_count=_env_int("PA_DAEMON_BAR_COUNT", int(general.analysis_bar_count or 100)),
@@ -597,6 +628,10 @@ class DaemonConfig:
             else:
                 sources.setdefault(field_name, "default")
 
+        overrides = overrides or {}
+        # argparse 会把没写的 --symbol 也塞进 overrides（值为 None），所以
+        # 「列表要重建」不能只看 key 在不在，必须看值是否真的给了。
+        symbol_overridden = False
         if overrides:
             for key, value in overrides.items():
                 if value is None:
@@ -606,6 +641,13 @@ class DaemonConfig:
                 setattr(cfg, key, value)
                 if key in sources or key in ("symbol", "timeframe", "data_source"):
                     sources[key] = "cli"
+                if key == "symbol":
+                    symbol_overridden = True
+        if symbol_overridden:
+            # --symbol 覆盖时列表也要跟着重建：validate() 会用 symbols[0] 回写
+            # symbol，不重建的话 CLI 指定 ETHUSDT 会被 env 里的 BTCUSDT 顶回去。
+            cfg.symbols = _split_symbols(cfg.symbol)
+            cfg.symbol = cfg.symbols[0]
         cfg.validate()
         return cfg
 
@@ -628,8 +670,21 @@ class DaemonConfig:
             )
         self.data_source = normalized
 
-        if not str(self.symbol).strip():
+        # 2026-11-25：多品种。symbols 为空时用 symbol 兜底 —— 旧代码/测试只传
+        # symbol 构造 DaemonConfig，不能因为它们没填 symbols 就启动失败。
+        raw_symbols = tuple(
+            text for text in (str(s).strip() for s in (self.symbols or (self.symbol,))) if text
+        )
+        if not raw_symbols:
             raise ConfigError("品种不能为空（PA_DAEMON_SYMBOL）")
+        self.symbols = tuple(dict.fromkeys(raw_symbols))
+        self.symbol = self.symbols[0]
+        if len(self.symbols) > _MAX_SYMBOLS:
+            raise ConfigError(
+                f"品种数量过多（{len(self.symbols)}），单进程最多 {_MAX_SYMBOLS} 个："
+                "每个品种一条行情订阅 + 一轮完整 AI 分析，客户机只有 4G 内存，"
+                "再多会把机器打爆。请拆成多个容器或减少品种。"
+            )
         if not str(self.timeframe).strip():
             raise ConfigError("周期不能为空（PA_DAEMON_TIMEFRAME）")
         # 2026-11-17 审计 P2-12：以前只判非空，周期写错（"1hour" / "30" / "1mon"）
@@ -679,8 +734,14 @@ class DaemonConfig:
         dry = bool(getattr(auto, "dry_run", True))
         ding = "on" if _notify_active("dingtalk", self.settings) else "off"
         push = "on" if _notify_active("pushplus", self.settings) else "off"
+        symbols = tuple(getattr(self, "symbols", ()) or (self.symbol,))
+        symbol_text = (
+            f"symbol={symbols[0]}"
+            if len(symbols) <= 1
+            else f"symbols={len(symbols)}:{','.join(symbols)}"
+        )
         return (
-            f"source={self.data_source} symbol={self.symbol} tf={self.timeframe} "
+            f"source={self.data_source} {symbol_text} tf={self.timeframe} "
             f"bars={self.bar_count} poll={self.poll_interval_s:g}s "
             f"cooldown={self.analysis_cooldown_s:g}s wait_close={self.wait_bar_close} "
             f"auto_trade={'on(' + venue + (', dry-run)' if dry else ', LIVE)') if auto.enabled else 'off'} "
