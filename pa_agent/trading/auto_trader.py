@@ -57,6 +57,7 @@ import hashlib
 import json
 import logging
 import os
+import math
 import re
 import threading
 import time
@@ -419,6 +420,22 @@ class AutoTrader:
         self.require_direction_consistency: bool = bool(
             opts.get("require_direction_consistency", False)
         )
+        #: ATR 倍数止损（见 _apply_atr_stop）。0 = 关闭，行为与旧版完全一致。
+        self.stop_atr_mult: float = max(
+            0.0, to_float(opts.get("stop_atr_mult"), 0.0)
+        )
+        self.atr_stop_max_mult: float = max(
+            0.0, to_float(opts.get("atr_stop_max_mult"), 2.0)
+        )
+        self.atr_stop_max_pct: float = max(
+            0.0, to_float(opts.get("atr_stop_max_pct"), 0.03)
+        )
+        #: True = 按「旧止损距离/新止损距离」缩小名义，保持单笔风险金额不变。
+        self.atr_stop_risk_normalize: bool = bool(
+            opts.get("atr_stop_risk_normalize", True)
+        )
+        #: 本轮 ATR 名义缩放系数（1.0 = 不缩放），由 _apply_atr_stop 写入。
+        self._atr_size_scale: float = 1.0
         self.allowed_symbols: tuple[str, ...] = tuple(
             text
             for text in (self._neutral_symbol(s) for s in (opts.get("allowed_symbols") or ()))
@@ -866,6 +883,7 @@ class AutoTrader:
         position_side: str,
         entry_price: float,
         qty: float,
+        attach_covers_stop: bool = False,
     ) -> tuple[ProtectionOrder, ...]:
         """开仓成交后立刻把止损 / TP1 / TP2 挂到交易所侧。
 
@@ -880,6 +898,8 @@ class AutoTrader:
         if not qty or qty <= 0:
             logger.warning("自动交易：成交数量为空，无法挂保护单")
             return ()
+
+        fill_qty = qty
 
         # 保护单要覆盖**整个持仓**：加仓时本笔只成交了一半，若按本笔数量
         # 挂止盈，剩下那一半就没有止盈；均价也应取整个持仓的成本价。
@@ -953,27 +973,43 @@ class AutoTrader:
                 )
         # tdMode 用持仓自己的 mgnMode（见 ``_held_position_detail`` 的说明）；
         # 查不到时传 None，让客户端退回实例默认值。
-        try:
-            orders = client.place_protections(
+        #
+        # 母单已随单附带止损时（attachAlgoOrds，成交瞬间由交易所激活）不能再
+        # 补挂一条固定张数的止损：两条会并存成「一仓两个止损」，
+        # 而 ``place_protections`` 见到两条同向止损会判成「价位不匹配」把两条
+        # 一起撤掉再重挂，中间留出无保护窗口（2026-12-15 实盘：attach 腿
+        # 4186505597375229953 与补挂腿 4186505134860939270 同时挂在 ETH 仓上）。
+        # 只有加仓（本仓已比这笔成交大）才需要按新均价重建止损，那时 attach
+        # 腿只覆盖本次成交量、必须换掉。
+        place_plans: tuple = plans
+        if attach_covers_stop and held_qty <= fill_qty + 1e-9:
+            place_plans = tuple(p for p in plans if p[0] != PROTECT_STOP_LOSS)
+            logger.info(
+                "自动交易：%s 止损已随母单附带，本次只补挂止盈（不重复挂止损）",
                 venue_symbol,
-                position_side=position_side,
-                plans=plans,
-                market_type=self.market_type,
-                margin_mode=held_mode or None,
             )
-        except Exception as exc:  # noqa: BLE001 — 绝不能让保护单拖垮开仓
-            logger.exception("自动交易：挂保护单异常")
-            return tuple(
-                ProtectionOrder(
-                    kind=kind,
-                    trigger_price=round(to_float(price, 0.0), 8),
-                    qty=round(to_float(leg_qty, 0.0), 8),
-                    message=f"挂保护单异常: {exc}",
+        orders: tuple[ProtectionOrder, ...] = ()
+        if place_plans:
+            try:
+                orders = client.place_protections(
+                    venue_symbol,
+                    position_side=position_side,
+                    plans=place_plans,
+                    market_type=self.market_type,
+                    margin_mode=held_mode or None,
                 )
-                for kind, price, leg_qty, _problem in plans
-            )
-
-        orders = tuple(orders or ())
+            except Exception as exc:  # noqa: BLE001 — 绝不能让保护单拖垮开仓
+                logger.exception("自动交易：挂保护单异常")
+                return tuple(
+                    ProtectionOrder(
+                        kind=kind,
+                        trigger_price=round(to_float(price, 0.0), 8),
+                        qty=round(to_float(leg_qty, 0.0), 8),
+                        message=f"挂保护单异常: {exc}",
+                    )
+                    for kind, price, leg_qty, _problem in plans
+                )
+            orders = tuple(orders or ())
         # 记下这一仓的原始止损 / 总张数：TP1 成交后靠它判断「已经减仓」。
         self._remember_breakeven_baseline(
             venue_symbol=venue_symbol,
@@ -1486,6 +1522,26 @@ class AutoTrader:
                 for p in plans
                 if isinstance(p, dict)
             ]
+            # 母单随单附带止损时（attach_sent>0），止损已在成交瞬间由交易所
+            # 激活，补挂计划里的那条止损必须去掉 —— 否则它与 attach 腿并存成
+            # 一仓两个止损，而 ``place_protections`` 见两条同向止损会判成
+            # 「价位不匹配」把两条一起撤掉重挂，中间留出无保护窗口
+            # （2026-12-15 实盘：ETH 仓上 attach 腿 4186505597375229953 与补挂
+            # 腿 4186505134860939270 同时挂着）。基线仍按原计划记，保本止损
+            # 要知道这一仓的原始止损价。
+            attach_stop_px = 0.0
+            baseline_plans = tuple_plans
+            if int(to_float(pending.get("attach_sent"), 0.0)) > 0:
+                attach_stop_px = next(
+                    (p[1] for p in tuple_plans if p[0] == PROTECT_STOP_LOSS and not p[3]),
+                    0.0,
+                )
+                tuple_plans = [p for p in tuple_plans if p[0] != PROTECT_STOP_LOSS]
+                logger.info(
+                    "自动交易：%s 止损已随母单附带（%s），补挂只补止盈腿",
+                    held_symbol,
+                    format_decimal(attach_stop_px) or "—",
+                )
             # tdMode 必须与这个仓真实使用的保证金模式一致。实例默认值来自
             # settings.json / PA_DAEMON_MARGIN_MODE，与「这个仓当初怎么开的」
             # 未必相同：2026-11-17 线上持仓是 cross，程序发 isolated，OKX
@@ -1494,16 +1550,30 @@ class AutoTrader:
             held_margin_mode = str(held_margin_mode or "").strip().lower()
             if held_margin_mode not in (MARGIN_ISOLATED, MARGIN_CROSS):
                 held_margin_mode = ""
-            protections = client.place_protections(
-                held_symbol,
-                position_side=position_side,
-                plans=tuple_plans,
-                market_type=self.market_type,
-                # 补偿场景（成交后才补挂）：场上不应已有保护单，
-                # 若真有也说明是别的路径挂的，不该在这里撤别人的单。
-                replace_on_mismatch=False,
-                margin_mode=held_margin_mode or None,
+            protections = (
+                client.place_protections(
+                    held_symbol,
+                    position_side=position_side,
+                    plans=tuple_plans,
+                    market_type=self.market_type,
+                    # 补偿场景（成交后才补挂）：场上不应已有保护单，
+                    # 若真有也说明是别的路径挂的，不该在这里撤别人的单。
+                    replace_on_mismatch=False,
+                    margin_mode=held_margin_mode or None,
+                )
+                if tuple_plans
+                else []
             )
+            if attach_stop_px > 0:
+                protections = [
+                    ProtectionOrder(
+                        kind=PROTECT_STOP_LOSS,
+                        ok=True,
+                        trigger_price=round(attach_stop_px, 8),
+                        qty=round(to_float(held, 0.0), 8),
+                        message="随母单附带（attachAlgoOrds），成交瞬间生效",
+                    )
+                ] + list(protections)
             # 补偿路径同样要记基线：这一仓是从流水的 protection_plan 补挂的，
             # 之后 TP1 成交一样要把剩余腿的止损抬到保本。
             self._remember_breakeven_baseline(
@@ -1511,7 +1581,7 @@ class AutoTrader:
                 position_side=position_side,
                 entry_price=fill_price,
                 qty=held,
-                plans=tuple_plans,
+                plans=baseline_plans,
             )
             total = len(protections)
             ok_count = sum(1 for o in protections if o.ok)
@@ -2029,6 +2099,127 @@ class AutoTrader:
 
     # ── 日志 / 计数 ───────────────────────────────────────────────────────────
 
+    def _apply_atr_stop(
+        self,
+        decision: Mapping[str, Any],
+        atr: float | None,
+        last_price: float | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Gate 4.4：把止损放宽到 max(模型止损, k×ATR14)，TP 按原 RR 同比外扩。
+
+        只放宽、绝不收紧；任何一环取不到（无 ATR / 缺价 / 止损为 0）都原样返回，
+        并在 note 里写明原因 —— 绝不让一个缺失指标挡住整笔下单。
+        """
+        out = dict(decision)
+        atr_v = to_float(atr, 0.0)
+        if not math.isfinite(atr_v) or atr_v <= 0:
+            return out, {"atr_stop": "skipped:no-atr"}
+        entry = self._entry_price(out, last_price)
+        sl = to_float(out.get("stop_loss_price"), 0.0)
+        tp = to_float(out.get("take_profit_price"), 0.0)
+        if entry <= 0 or sl <= 0 or tp <= 0:
+            return out, {"atr_stop": "skipped:missing-price"}
+        old = abs(entry - sl)
+        if old <= 1e-12:
+            return out, {"atr_stop": "skipped:zero-stop"}
+
+        want = self.stop_atr_mult * atr_v
+        cap_parts: list[float] = []
+        if self.atr_stop_max_mult > 0:
+            cap_parts.append(self.atr_stop_max_mult * atr_v)
+        if self.atr_stop_max_pct > 0:
+            cap_parts.append(self.atr_stop_max_pct * entry)
+        cap = min(cap_parts) if cap_parts else want
+        # 关键：cap 只能限制「放宽后的距离」，绝不能把止损收紧到原距离以内。
+        new = max(old, min(want, cap))
+        if new <= old + 1e-12:
+            return out, {
+                "atr_stop": "kept:model-wider",
+                "atr14": round(atr_v, 8),
+                "sl_atr_ratio": round(old / atr_v, 4),
+            }
+
+        short = sl > entry
+        sign = 1.0 if short else -1.0
+        rr = abs(tp - entry) / old
+        scale = old / new
+        out["stop_loss_price"] = entry + sign * new
+        out.pop("stop_loss", None)
+        out["take_profit_price"] = entry + (tp - entry) * (new / old)
+        tp2 = to_float(out.get("take_profit_price_2"), 0.0)
+        if tp2 > 0:
+            out["take_profit_price_2"] = entry + (tp2 - entry) * (new / old)
+        if self.atr_stop_risk_normalize:
+            self._atr_size_scale = scale
+        return out, {
+            "atr_stop": "widened",
+            "atr14": round(atr_v, 8),
+            "sl_dist_old": round(old, 8),
+            "sl_dist_new": round(new, 8),
+            "atr_cap_hit": bool(want > cap + 1e-12),
+            "plan_rr": round(rr, 3),
+            "atr_size_scale": round(
+                scale if self.atr_stop_risk_normalize else 1.0, 3
+            ),
+        }
+
+    def _planned_metrics(
+        self,
+        decision: dict[str, Any],
+        *,
+        atr: float | None,
+        last_price: float | None,
+    ) -> dict[str, Any]:
+        """P0.3：把「决策当时」的计划度量摊平进流水（只读，不参与判断）。
+
+        为什么要在这里写：离线归因只能拿成交价反推止损距离，还要靠
+        「建仓前 240 分钟内最近一条决策」这种启发式去配订单 —— 100 条持仓
+        里能配上 48 笔。写在这里以后，一条流水自带当时的入场/止损/止盈、
+        止损距离、SL/ATR、计划盈亏比，配对与反推都省掉。
+
+        约定：取不到的一律写 0（不写 null），下游按 0 = 未知处理；
+        risk_usdt / risk_pct_of_notional 要等规模算出来，由
+        _fill_risk_metrics 在 finish() 里补。
+        """
+        d = decision if isinstance(decision, dict) else {}
+        entry = to_float(d.get("entry_price"), 0.0) or to_float(last_price, 0.0)
+        sl = to_float(d.get("stop_loss_price", d.get("stop_loss")), 0.0)
+        tp1 = to_float(d.get("take_profit_price"), 0.0)
+        tp2 = to_float(d.get("take_profit_price_2"), 0.0)
+        sl_dist = abs(entry - sl) if entry > 0 and sl > 0 else 0.0
+        rr = (abs(tp1 - entry) / sl_dist) if (tp1 > 0 and sl_dist > 0) else 0.0
+        atr_v = to_float(atr, 0.0)
+        return {
+            "entry_price_planned": entry,
+            "stop_loss_price": sl,
+            "take_profit_price": tp1,
+            "take_profit_price_2": tp2,
+            "sl_distance": round(sl_dist, 8),
+            "atr_at_signal": round(atr_v, 8) if atr_v > 0 else 0.0,
+            "sl_atr_ratio": (
+                round(sl_dist / atr_v, 4) if (atr_v > 0 and sl_dist > 0) else 0.0
+            ),
+            "planned_rr": round(rr, 4),
+            "confidence": _parse_confidence(d) or 0,
+            "risk_usdt": 0.0,
+            "risk_pct_of_notional": 0.0,
+        }
+
+    @staticmethod
+    def _fill_risk_metrics(record: dict[str, Any]) -> None:
+        """用最终名义把止损风险折算成 USDT（名义 × 止损距离占比）。
+
+        不乘 ctVal：名义本身就是「张数 × ctVal × 价」，用价格占比折算
+        对现货/合约都成立，也不会因品种面值不同而算错。
+        """
+        entry = to_float(record.get("entry_price_planned"), 0.0)
+        notional = to_float(record.get("notional_usdt"), 0.0)
+        sl_dist = to_float(record.get("sl_distance"), 0.0)
+        if entry > 0 and notional > 0 and sl_dist > 0:
+            frac = min(sl_dist / entry, 1.0)
+            record["risk_usdt"] = round(frac * notional, 4)
+            record["risk_pct_of_notional"] = round(frac * 100.0, 3)
+
     def _log_record(self, record: dict[str, Any]) -> None:
         """Append one JSON line; never raises.
 
@@ -2311,6 +2502,7 @@ class AutoTrader:
         symbol: str,
         timeframe: str,
         last_price: float | None = None,
+        atr: float | None = None,
     ) -> AutoTradeOutcome:
         """串行化的下单入口（同一实例同一时刻只允许一次评估）。
 
@@ -2333,7 +2525,11 @@ class AutoTrader:
             )
         try:
             return self._evaluate(
-                decision, symbol=symbol, timeframe=timeframe, last_price=last_price
+                decision,
+                symbol=symbol,
+                timeframe=timeframe,
+                last_price=last_price,
+                atr=atr,
             )
         finally:
             self._order_lock.release()
@@ -2345,11 +2541,18 @@ class AutoTrader:
         symbol: str,
         timeframe: str,
         last_price: float | None = None,
+        atr: float | None = None,
     ) -> AutoTradeOutcome:
         """Run the gate chain and (unless dry-run) submit one order.
 
         永远不会抛异常：任何内部错误都降级成 ``executed=False`` 的结果。
         """
+        # Gate 4.4 — ATR 倍数止损：先改写几何，再走 Gate 4.5 / 4.6。
+        # 0 = 关闭；_atr_size_scale 留给后面的名义计算做风险归一。
+        self._atr_size_scale = 1.0
+        atr_note: dict[str, Any] = {}
+        if self.stop_atr_mult > 0:
+            decision, atr_note = self._apply_atr_stop(decision, atr, last_price)
         record: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "venue": self.venue,
@@ -2375,6 +2578,9 @@ class AutoTrader:
             "position_side": self.position_side or POSITION_LONG,
             "margin_mode": self.margin_mode,
             "order_status": _STATUS_SKIPPED,
+            # ── P0.3 计划度量（只记录，不参与任何 Gate 判断；取不到给 0） ──
+            **self._planned_metrics(decision, atr=atr, last_price=last_price),
+            **atr_note,
         }
 
         def finish(outcome: AutoTradeOutcome, message: str = "") -> AutoTradeOutcome:
@@ -2392,6 +2598,7 @@ class AutoTrader:
             record["margin_usdt"] = outcome.margin_usdt
             record["notional_usdt"] = outcome.notional_usdt
             record["order_status"] = self._order_status(outcome, result)
+            self._fill_risk_metrics(record)
             self._log_record(record)
             return outcome
 
@@ -2806,6 +3013,11 @@ class AutoTrader:
             use_margin = is_futures and not is_cross and self.margin_per_trade_usdt > 0
             notional = self._notional_from_decision(decision)
             clamped = False
+            _atr_size_scale = (
+                self._atr_size_scale
+                if self.atr_stop_risk_normalize and 0.0 < self._atr_size_scale < 1.0
+                else 1.0
+            )
             if use_margin:
                 # 逐仓 + 面板填了「每单保证金」：名义 = 保证金 × 杠杆。
                 # 但**仍然受 max_notional_usdt 封顶**：否则「每单保证金 100 ×
@@ -2831,6 +3043,9 @@ class AutoTrader:
                 if self.max_notional_usdt > 0 and notional > self.max_notional_usdt:
                     notional = self.max_notional_usdt
                     clamped = True
+            # ATR 风险归一：只缩名义，不缩止损；cross 也走这条。
+            if _atr_size_scale < 1.0:
+                notional *= _atr_size_scale
             if notional <= 0:
                 return finish(
                     AutoTradeOutcome(
@@ -2849,8 +3064,9 @@ class AutoTrader:
             # 这里只给出「预计占用保证金」用于日志与历史记录展示。
             margin_usdt = notional / float(leverage) if leverage > 0 else notional
             if use_margin and not clamped:
-                # 逐仓以面板保证金为准，避免夹取杠杆后出现浮点漂移
-                margin_usdt = self.margin_per_trade_usdt
+                # 逐仓以面板保证金为准，避免夹取杠杆后出现浮点漂移；
+                # 这里同步乘以 ATR 风险归一系数，不能把前面缩小的名义又还原。
+                margin_usdt = self.margin_per_trade_usdt * _atr_size_scale
                 notional = margin_usdt * float(leverage)
             # 被上限收敛过的情况不再回推：此时应保持不变式
             # 名义 ≤ max_notional_usdt，保证金 = 名义 ÷ 杠杆（由上面那行算出）。
@@ -3244,6 +3460,7 @@ class AutoTrader:
                     position_side=position_side,
                     entry_price=fill_price,
                     qty=fill_qty,
+                    attach_covers_stop=True,
                 )
                 # 补挂结果里若没有「止损已就位」的记录，补一条如实描述 attach 的
                 # 视图：止损确实在交易所侧，不该因为补挂查询没回显就报失败。

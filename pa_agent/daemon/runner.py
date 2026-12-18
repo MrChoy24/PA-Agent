@@ -859,7 +859,17 @@ class DaemonRunner:
         if had_order:
             notified = self._post_order_followup(inner, s2_full, stage1, frame)
 
-        trade_reason = self._maybe_auto_trade(inner)
+        # P0.3：把信号棒的 ATR14 带进下单流水（取不到就传 None，不影响下单）
+        _atr: float | None = None
+        try:
+            _arr = list(getattr(getattr(frame, "indicators", None), "atr14", []) or [])
+            if _arr:
+                _v = float(_arr[0])
+                if _v == _v and _v > 0:
+                    _atr = _v
+        except Exception:  # noqa: BLE001 — 指标缺失不影响交易
+            _atr = None
+        trade_reason = self._maybe_auto_trade(inner, atr=_atr)
 
         outcome = AnalysisOutcome(
             ran=True,
@@ -992,6 +1002,18 @@ class DaemonRunner:
                 # TP1 成交后把剩余腿止损移到保本（2026-11-28）
                 "move_stop_to_breakeven": bool(
                     getattr(cfg, "move_stop_to_breakeven", True)
+                ),
+                # ATR 倍数止损（2026-12-09 A 案）：必须显式透传，
+                # 否则 AutoTrader 会按默认 0 关闭，settings 里的值等于没写。
+                "stop_atr_mult": float(getattr(cfg, "stop_atr_mult", 0.0) or 0.0),
+                "atr_stop_max_mult": float(
+                    getattr(cfg, "atr_stop_max_mult", 2.0) or 0.0
+                ),
+                "atr_stop_max_pct": float(
+                    getattr(cfg, "atr_stop_max_pct", 0.03) or 0.0
+                ),
+                "atr_stop_risk_normalize": bool(
+                    getattr(cfg, "atr_stop_risk_normalize", True)
                 ),
                 # 下单参数（与桌面版「下单参数条」共用同一份 settings）
                 "market_type": str(getattr(cfg, "market_type", "spot") or "spot"),
@@ -1142,7 +1164,7 @@ class DaemonRunner:
             logger.warning("自动交易：查询已有持仓失败（本次不拦截开仓）：%s", exc)
             return False
 
-    def _maybe_auto_trade(self, inner: dict) -> str:
+    def _maybe_auto_trade(self, inner: dict, atr: float | None = None) -> str:
         opts = self._auto_trade_options()
         if not opts.get("enabled"):
             return ""
@@ -1169,6 +1191,7 @@ class DaemonRunner:
                 symbol=self._cfg.symbol,
                 timeframe=self._cfg.timeframe,
                 last_price=last_price,
+                atr=atr,
             )
             logger.info(
                 "自动交易：executed=%s dry_run=%s reason=%s",

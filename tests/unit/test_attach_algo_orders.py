@@ -25,6 +25,7 @@ from pa_agent.trading.common import (
     PROTECT_STOP_LOSS,
     PROTECT_TAKE_PROFIT_1,
     PROTECT_TAKE_PROFIT_2,
+    ProtectionOrder,
     TradeResult,
 )
 from pa_agent.trading.okx_trader import OKXTrader
@@ -379,6 +380,11 @@ def test_gate_ten_passes_the_attach_plan_for_okx_futures(log_path: Path) -> None
     ]
     # attach 只带止损 → 止盈仍必须走一次补挂（幂等路径，不撤不重建）
     assert len(client.protections) == 1
+    placed = client.protections[0]["plans"]
+    assert [p[0] for p in placed] == [PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2], (
+        "止损已随母单附带，补挂不能再挂一条固定张数止损 —— 否则一仓两个止损，"
+        "下一次重建时两条会被一起撤掉（2026-12-15 实盘）"
+    )
     assert out.result is not None
     assert [p.kind for p in out.result.protections] == [
         PROTECT_STOP_LOSS, PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2
@@ -505,3 +511,101 @@ def test_pending_watch_is_false_when_nothing_is_pending(tmp_path: Path) -> None:
     log = tmp_path / "auto_orders.jsonl"
     trader = AutoTrader(_opts(log), venue="okx")
     assert trader.pending_watch_active() is False
+
+
+# ── E. 补挂不得与 attach 止损叠成两条 ──────────────────────────────────────
+
+
+class _ResumeAttachClient:
+    """限价单成交后补挂：记录补挂请求，返回每条腿的结果。"""
+
+    def __init__(self, *, qty: float = 0.05) -> None:
+        self.protections: list[dict[str, Any]] = []
+        self._qty = qty
+
+    def list_positions(self):
+        return True, "ok", [
+            {
+                "symbol": "ETH-USDT-SWAP",
+                "position_side": "long",
+                "size": self._qty,
+                "entry_price": 2000.0,
+                "margin_mode": "cross",
+            }
+        ]
+
+    def _order_fill_info(self, inst_id: str, ord_id: str, *, retries: int = 3):
+        return {"state": "filled", "fill_sz": self._qty, "avg_px": 2000.0}
+
+    def place_protections(self, symbol, *, position_side, plans, **kwargs: Any):
+        self.protections.append({"symbol": symbol, "plans": list(plans)})
+        return [
+            ProtectionOrder(
+                kind=kind, ok=True, trigger_price=price, qty=qty, message="ok"
+            )
+            for kind, price, qty, _problem in plans
+        ]
+
+
+def _write_pending_fill(log_path: Path, **overrides: Any) -> None:
+    ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    record = {
+        "ts": ts,
+        "venue": "okx",
+        "symbol": "ETHUSDT",
+        "order_id": "ENTRY-ATTACH",
+        "pending_fill": True,
+        "trigger_price": 2000.0,
+        "side": "buy",
+        "position_side": "long",
+        "qty": 0.05,
+        "protection_plan": [
+            {"kind": PROTECT_STOP_LOSS, "trigger_price": 1990.0, "qty": 0.05, "problem": ""},
+            {"kind": PROTECT_TAKE_PROFIT_1, "trigger_price": 2010.0, "qty": 0.03, "problem": ""},
+            {"kind": PROTECT_TAKE_PROFIT_2, "trigger_price": 2020.0, "qty": 0.02, "problem": ""},
+        ],
+    }
+    record.update(overrides)
+    log_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def test_resume_does_not_duplicate_the_attached_stop(tmp_path: Path) -> None:
+    """2026-12-15 实盘：attach 止损与补挂止损同时挂在同一个仓上。
+
+    限价单下单时带了 attachAlgoOrds 止损（attach_sent>0），成交后补偿链路
+    又按 protection_plan 补挂了一条固定张数止损 —— 一仓两个止损，而且
+    ``place_protections`` 见两条同向止损会判成价位不匹配、把两条一起撤掉
+    再重挂，中间留出无保护窗口。attach 已由交易所激活，补挂只补止盈。
+    """
+    _write_pending_fill(tmp_path / "auto_orders.jsonl", attach_sent=1)
+    trader = AutoTrader(_opts(tmp_path / "auto_orders.jsonl"), venue="okx")
+    client = _ResumeAttachClient()
+    trader._trader = client
+
+    handled, _message = trader.resume_pending_trigger()
+
+    assert handled is True
+    assert client.protections, "止盈腿仍必须补挂"
+    placed = client.protections[0]["plans"]
+    assert [p[0] for p in placed] == [PROTECT_TAKE_PROFIT_1, PROTECT_TAKE_PROFIT_2]
+    assert PROTECT_STOP_LOSS not in [p[0] for p in placed], (
+        "attach 止损已在交易所侧生效，补挂它只会多出一条重复止损"
+    )
+
+
+def test_resume_without_attach_still_places_the_stop(tmp_path: Path) -> None:
+    """没有 attach 的记录必须照常补挂止损，别把保护一起省掉。"""
+    _write_pending_fill(tmp_path / "auto_orders.jsonl")
+    trader = AutoTrader(_opts(tmp_path / "auto_orders.jsonl"), venue="okx")
+    client = _ResumeAttachClient()
+    trader._trader = client
+
+    handled, _message = trader.resume_pending_trigger()
+
+    assert handled is True
+    placed = client.protections[0]["plans"]
+    assert [p[0] for p in placed] == [
+        PROTECT_STOP_LOSS,
+        PROTECT_TAKE_PROFIT_1,
+        PROTECT_TAKE_PROFIT_2,
+    ]

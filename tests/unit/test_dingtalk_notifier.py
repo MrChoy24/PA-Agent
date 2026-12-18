@@ -195,7 +195,7 @@ def test_unparseable_reply_returns_false(monkeypatch: pytest.MonkeyPatch) -> Non
     assert send_text("hello", settings=_settings()) is False
 
 
-# ── (d) 下单信号内容包含品种与 TP1/TP2 ───────────────────────────────────────
+# ── (d) 下单信号内容：标题 + 紧凑价位块 + 200 字理由 ─────────────────────────
 def test_send_order_signal_builds_markdown_payload(captured: list[dict[str, Any]]) -> None:
     decision = {
         "order_type": "限价单",
@@ -219,14 +219,114 @@ def test_send_order_signal_builds_markdown_payload(captured: list[dict[str, Any]
     assert ok is True
     payload = captured[0]["json"]
     assert payload["msgtype"] == "markdown"
+    assert payload["markdown"]["title"] == "🟢 [PA 信号] XAUUSDm 15m 做多 · 限价单"
     text = payload["markdown"]["text"]
+    assert text.startswith("#### 🟢 [PA 信号] XAUUSDm 15m 做多 · 限价单")
     assert "XAUUSDm" in text
-    assert "2401.5" in text
-    assert "2415.0" in text  # TP1
-    assert "2425.5" in text  # TP2
-    assert "####" in text
-    assert text.count("…") == 1  # reasoning 截断到 600 字
-    assert len(text.split("决策理由")[1]) <= 900
+    assert "**入场**：2401.5" in text and "**止损**：2395.0" in text
+    assert "**TP1**：2415.0" in text and "**TP2**：2425.5" in text
+    # RR = |2415-2401.5| / |2401.5-2395| = 13.5/6.5 = 2.08
+    assert "**RR**：1:2.08" in text
+    assert "**置信度**：78" in text and "**胜率**：63" in text
+    assert text.count("…") == 1, "理由应截断到 200 字（末尾一个省略号）"
+    reason_part = text.split("📝 ", 1)[1].split("\n", 1)[0]
+    assert len(reason_part) <= 201
+
+
+def test_order_signal_bearish_title_and_no_rr_when_uncomputable(
+    captured: list[dict[str, Any]],
+) -> None:
+    """做空标题用 🔴；缺止损/止盈算不出 RR 时不显示 RR 行片段。"""
+    send_order_signal(
+        {"order_type": "市价单", "order_direction": "bearish"},
+        {},
+        "ETHUSDT",
+        "30m",
+        settings=_settings(),
+    )
+    text = captured[0]["json"]["markdown"]["text"]
+    assert captured[0]["json"]["markdown"]["title"] == "🔴 [PA 信号] ETHUSDT 30m 做空 · 市价单"
+    assert "**RR**" not in text
+
+
+def test_next_cycle_truncated_to_100_chars(captured: list[dict[str, Any]]) -> None:
+    stage2 = {
+        "next_cycle_prediction": {
+            "cycle": "看涨延续",
+            "reasoning": "动能" * 200,
+        }
+    }
+    send_order_signal(
+        {"order_type": "限价单", "order_direction": "bullish", "reasoning": ""},
+        stage2,
+        "ETHUSDT",
+        "1h",
+        settings=_settings(),
+    )
+    text = captured[0]["json"]["markdown"]["text"]
+    assert "- **🔮 下周期**：看涨延续" in text
+    ncp_part = text.split("🔮 下周期", 1)[1]
+    assert "…" in ncp_part
+    assert ncp_part.count("…") == 1
+    ncp_reason = ncp_part.split("\n> ", 1)[1]
+    assert len(ncp_reason) <= 101
+
+
+def test_order_signal_reasoning_whitespace_is_collapsed(captured: list[dict[str, Any]]) -> None:
+    decision = {
+        "order_type": "限价单",
+        "order_direction": "bullish",
+        "entry_price": 100.0,
+        "stop_loss_price": 90.0,
+        "take_profit_price": 130.0,
+        "reasoning": "  第一行\n\n\n第二行   第三行\t结束 ",
+    }
+    send_order_signal(decision, {}, "ETHUSDT", "30m", settings=_settings())
+
+    text = captured[0]["json"]["markdown"]["text"]
+    assert "> 📝 第一行 第二行 第三行 结束" in text
+    assert "\n\n\n" not in text
+    non_empty = [line for line in text.splitlines() if line.strip()]
+    assert len(non_empty) <= 6, "挂单分析应紧凑到一屏看完"
+
+
+def test_order_signal_short_rr_uses_absolute_distance(
+    captured: list[dict[str, Any]],
+) -> None:
+    decision = {
+        "order_type": "限价单",
+        "order_direction": "bearish",
+        "entry_price": 2000,
+        "stop_loss_price": 2050,
+        "take_profit_price": 1900,
+    }
+    send_order_signal(decision, {}, "ETHUSDT", "30m", settings=_settings())
+
+    text = captured[0]["json"]["markdown"]["text"]
+    assert "**RR**：1:2.00" in text
+
+
+def test_order_signal_without_reasoning_omits_quote_block(
+    captured: list[dict[str, Any]],
+) -> None:
+    send_order_signal(
+        {"order_type": "限价单", "order_direction": "bullish", "reasoning": ""},
+        {},
+        "ETHUSDT",
+        "30m",
+        settings=_settings(),
+    )
+    assert "📝" not in captured[0]["json"]["markdown"]["text"]
+
+
+def test_notify_module_does_not_import_trading_or_qt() -> None:
+    """notify 层不得 import pa_agent.trading / PyQt（保护单标签用本地映射）。"""
+    import io
+
+    src = io.open(dt.__file__, encoding="utf-8").read()
+    assert "pa_agent.trading" not in src
+    assert "PyQt" not in src
+    assert "pa_agent.gui" not in src
 
 
 def test_send_order_signal_respects_at_and_msg_type(captured: list[dict[str, Any]]) -> None:

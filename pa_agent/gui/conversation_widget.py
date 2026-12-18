@@ -584,7 +584,9 @@ class ConversationWidget(QWidget):
         self._worker.error.connect(self._on_reply_error)
         self._worker.finished.connect(lambda *_: self._on_worker_done())
         self._worker.error.connect(lambda *_: self._on_worker_done())
-        self._worker.start()
+        from pa_agent.util.qt_threads import start_tracked
+
+        start_tracked(self._worker, name="ConversationChatWorker")
 
     def _on_stop(self) -> None:
         if self._cancel_token is not None:

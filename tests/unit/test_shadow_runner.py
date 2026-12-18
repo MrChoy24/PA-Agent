@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -187,6 +188,71 @@ def test_write_round_appends_jsonl(tmp_path) -> None:
     assert '"calls": 2' in text
 
 
+def test_extract_metrics_prefers_observed_free_pool_attempts() -> None:
+    record = _record(
+        s1={"content": "{}"},
+        s2={"content": "{}"},
+        decision={"decision": {"order_type": "不下单"}},
+    )
+    observed = [
+        _attempt("x"),
+        _attempt("y", error="Error code: 429 - limit", status=429),
+    ]
+
+    row = runner.extract_metrics(
+        record,
+        validator=_Validator(),
+        frame=None,
+        cfg=ShadowConfig(),
+        round_ms=1.0,
+        observed=observed,
+    )
+
+    assert row["calls"] == 2
+    assert row["http_429"] == 1
+    assert row["models"] == ["x", "y"]
+
+
+def test_capture_free_pool_calls_records_and_restores() -> None:
+    from pa_agent.ai import sensenova_fallback
+
+    def _fake(*args, **kwargs):
+        return SimpleNamespace(
+            attempts=[
+                SimpleNamespace(
+                    provider="kilo",
+                    model="m1",
+                    ok=False,
+                    error="Error code: 429 - limit",
+                    latency_ms=12.34,
+                    http_status=429,
+                ),
+                SimpleNamespace(
+                    provider="kilo",
+                    model="m2",
+                    ok=True,
+                    error="",
+                    latency_ms=56.0,
+                    http_status=200,
+                ),
+            ]
+        )
+
+    original = sensenova_fallback.run_free_stage_fallback
+    sensenova_fallback.run_free_stage_fallback = _fake
+    try:
+        with runner._capture_free_pool_calls() as rows:
+            assert rows == []
+            sensenova_fallback.run_free_stage_fallback()
+        assert [row["model"] for row in rows] == ["m1", "m2"]
+        assert rows[0]["http_status"] == 429
+        assert rows[0]["latency_ms"] == 12.3
+        # 退出时必须还原模块属性，否则会污染同进程后续轮次
+        assert sensenova_fallback.run_free_stage_fallback is _fake
+    finally:
+        sensenova_fallback.run_free_stage_fallback = original
+
+
 def test_shadow_package_never_touches_trading_or_pending() -> None:
     shadow_dir = Path(__file__).resolve().parents[2] / "pa_agent" / "shadow"
     sources = sorted(shadow_dir.glob("*.py"))
@@ -217,3 +283,36 @@ def test_shadow_package_never_touches_trading_or_pending() -> None:
         assert paths == [], path.name
     runner_source = (shadow_dir / "runner.py").read_text(encoding="utf-8")
     assert "append_line" in runner_source
+
+
+def test_shadow_config_enables_free_window(monkeypatch):
+    monkeypatch.delenv("PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS", raising=False)
+    monkeypatch.delenv("PA_AGENT_FREE_OUTPUT_BUDGET_TOKENS", raising=False)
+    shadow_config(Settings())
+    assert os.environ["PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS"] == "2000000"
+    assert os.environ["PA_AGENT_FREE_OUTPUT_BUDGET_TOKENS"] == "64000"
+    os.environ.pop("PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS", None)
+    os.environ.pop("PA_AGENT_FREE_OUTPUT_BUDGET_TOKENS", None)
+
+
+def test_shadow_settings_marks_shadow_lane():
+    settings = Settings()
+    cfg = shadow_config(settings)
+    shadowed = shadow_settings(settings, cfg)
+    assert shadowed.provider.shadow_lane is True
+
+
+def test_combined_fallback_chain_skips_env_for_shadow_lane(monkeypatch):
+    from pa_agent.ai import extra_providers as ep
+
+    env_entry = AIProviderSettings(
+        name="envfb", model="deepseek-x", base_url="https://env.example/v1", api_key="k"
+    )
+    monkeypatch.setattr(ep, "env_fallbacks", lambda **kwargs: [env_entry])
+    provider = AIProviderSettings(
+        model="m", base_url="https://m.example/v1", api_key="x", shadow_lane=True
+    )
+    # 生产语义不变：显式允许时 env 池优先。
+    assert ep.combined_fallback_chain(provider, None) == [env_entry]
+    # 影子车道：忽略 env 池，清空的 provider.fallbacks 不会被 env 补回来。
+    assert ep.combined_fallback_chain(provider, None, include_env=False) == []

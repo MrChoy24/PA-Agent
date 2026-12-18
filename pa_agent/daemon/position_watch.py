@@ -55,12 +55,21 @@ _KIND_LABELS = {
     KIND_REDUCED: "减仓",
     KIND_CLOSED: "平仓",
 }
+#: 事件类型 → (标题图标, 标题标签)，一眼看出平仓 / 减仓 / 开仓。
+_KIND_TITLES = {
+    KIND_OPENED: ("📈", "[PA 开仓]"),
+    KIND_INCREASED: ("➕", "[PA 加仓]"),
+    KIND_REDUCED: ("🎯", "[PA 减仓]"),
+    KIND_CLOSED: ("🏁", "[PA 平仓]"),
+}
 _SIDE_LABELS = {"long": "多", "short": "空"}
-_KIND_HINTS = {
+_SIDE_EMOJI = {"long": "🟢", "short": "🔴"}
+#: 事件类型 → 简短一句话备注（去掉冗长括号解释）。
+_KIND_NOTES = {
     KIND_OPENED: "新开仓位（程序自动下单或人工开仓）",
-    KIND_INCREASED: "同向加仓，持仓均价已被摊薄或抬高",
-    KIND_REDUCED: "部分平仓（可能是止盈触发、人工减仓或止损分批）",
-    KIND_CLOSED: "仓位已清空：止盈/止损在交易所侧触发，或人工平仓",
+    KIND_INCREASED: "同向加仓，持仓均价已更新",
+    KIND_REDUCED: "部分平仓（可能触发 TP1）",
+    KIND_CLOSED: "仓位已清空（TP/SL 触发或手动平仓）",
 }
 
 #: 张数比较容差：contracts 由字符串转 float，不同轮询之间会有浮点抖动
@@ -249,25 +258,30 @@ def _fmt_price(value: float) -> str:
 
 
 def format_event(event: Mapping[str, Any], *, ts_text: str | None = None) -> tuple[str, str]:
-    """把一条事件变成钉钉 markdown 的（标题, 正文）。"""
+    """把一条事件变成钉钉 markdown 的（标题, 正文）."""
     kind = str(event.get("kind") or "")
-    label = _KIND_LABELS.get(kind, kind)
+    icon, tag = _KIND_TITLES.get(kind, ("🔔", f"[PA {_KIND_LABELS.get(kind, kind)}]"))
     symbol = str(event.get("symbol") or "—")
     side_raw = str(event.get("position_side") or "").lower()
     side = _SIDE_LABELS.get(side_raw, side_raw or "—")
+    side_emoji = _SIDE_EMOJI.get(side_raw, "")
     before = _as_float(event.get("previous_contracts"))
     after = _as_float(event.get("current_contracts"))
     delta = _as_float(event.get("delta_contracts"))
-    title = f"持仓变化：{symbol} {label}（{side}）"
+    title = f"{icon} {tag} {symbol} {side_emoji}{side}"
+
+    entry_line = f"- **入场均价**：{_fmt_price(_as_float(event.get('entry_price')))}"
+    mark = _as_float(event.get("mark_price"))
+    if mark > 0:
+        entry_line += f"　**参考价**：{_fmt_price(mark)}"
+
     lines = [
-        f"- **品种**：{symbol}",
-        f"- **方向**：{side}（{side_raw or '—'}）",
-        f"- **张数**：{_fmt_qty(before)} → {_fmt_qty(after)}（{delta:+g} 张）",
-        f"- **入场均价**：{_fmt_price(_as_float(event.get('entry_price')))}",
-        f"- **说明**：{_KIND_HINTS.get(kind, '持仓发生变化')}",
+        f"- **张数**：{_fmt_qty(before)} → **{_fmt_qty(after)}**（{delta:+g} 张）",
+        entry_line,
+        f"- **备注**：{_KIND_NOTES.get(kind, '持仓发生变化')}",
     ]
     if ts_text:
-        lines.append(f"- **时间**：{ts_text}")
+        lines.append(f"> 时间：{ts_text}")
     return title, "\n".join(lines)
 
 

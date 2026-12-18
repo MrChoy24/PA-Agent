@@ -50,6 +50,11 @@ _CSV_FIELDNAMES = [
     "entry_rule",
     "entry_basis_bar",
     "entry_basis_extreme",
+    # ── P0.3 计划度量（决策当时的 ATR / 止损距离 / 计划盈亏比） ──────────────
+    "atr_at_signal",
+    "sl_distance",
+    "sl_atr_ratio",
+    "planned_rr",
     # ── Confidence & win-rate ──────────────────────────────────────────────────
     "diagnosis_confidence",
     "diagnosis_confidence_reasoning",
@@ -538,6 +543,32 @@ def _save_trade_record_impl(
         cooldown_bars=structure_flip_cooldown_bars,
     )
 
+    # ── P0.3 计划度量：ATR 取信号棒（frame.indicators.atr14[0]） ────────────
+    atr_val = 0.0
+    try:
+        _ind = getattr(frame, "indicators", None)
+        _arr = list(getattr(_ind, "atr14", []) or [])
+        if _arr:
+            _v = float(_arr[0])
+            if _v == _v and _v > 0:
+                atr_val = _v
+    except Exception:  # noqa: BLE001 — 指标取不到不影响写记录
+        atr_val = 0.0
+    _m_entry = _parse_sr_price(dec.get("entry_price")) or 0.0
+    _m_sl = _parse_sr_price(dec.get("stop_loss_price")) or 0.0
+    _m_tp1 = _parse_sr_price(dec.get("take_profit_price")) or 0.0
+    _m_sl_dist = (
+        abs(_m_entry - _m_sl) if _m_entry > 0 and _m_sl > 0 else 0.0
+    )
+    _m_rr = (
+        abs(_m_tp1 - _m_entry) / _m_sl_dist
+        if _m_tp1 > 0 and _m_sl_dist > 0
+        else 0.0
+    )
+    _m_atr_ratio = (
+        _m_sl_dist / atr_val if atr_val > 0 and _m_sl_dist > 0 else 0.0
+    )
+
     # ── Build CSV row ─────────────────────────────────────────────────────────
     row = {
         "record_time": record_time,
@@ -555,6 +586,10 @@ def _save_trade_record_impl(
         "entry_rule": _get(dec, "entry_rule"),
         "entry_basis_bar": _get(dec, "entry_basis_bar"),
         "entry_basis_extreme": _get(dec, "entry_basis_extreme"),
+        "atr_at_signal": round(atr_val, 8) if atr_val > 0 else "",
+        "sl_distance": round(_m_sl_dist, 8) if _m_sl_dist > 0 else "",
+        "sl_atr_ratio": round(_m_atr_ratio, 4) if _m_atr_ratio > 0 else "",
+        "planned_rr": round(_m_rr, 4) if _m_rr > 0 else "",
 
         "diagnosis_confidence": _get(dec, "diagnosis_confidence"),
         "diagnosis_confidence_reasoning": _get(dec, "diagnosis_confidence_reasoning"),

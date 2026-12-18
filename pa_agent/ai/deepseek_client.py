@@ -132,6 +132,17 @@ def _is_deepseek_model(model: str) -> bool:
     return "deepseek" in m
 
 
+def _is_codearts_model(model: str) -> bool:
+    """True for CodeArts gateway model ids (e.g. codearts/deepseek-v4.1-flash-1017).
+
+    CodeArts is an OpenAI-compatible gateway, not native DeepSeek. Its upstream
+    rejects DeepSeek's thinking.type=adaptive on the streaming path with a
+    generic 400, while accepting enabled / disabled; it also does not need
+    output_config. Model ids are provider-qualified as codearts/<id>.
+    """
+    return (model or "").strip().lower().startswith("codearts/")
+
+
 def _is_qclaw_openclaw_agent(settings: AIProviderSettings) -> bool:
     """True when requests go through QClaw's public-gateway OpenClaw Agent."""
     from pa_agent.ai.qclaw_connector import detect_qclaw, is_openclaw_model
@@ -595,6 +606,14 @@ def _resolve_thinking_params(
                 _effort_text = "high"
             return {}, _effort_text
         return {}, None
+
+    if _is_codearts_model(model):
+        # CodeArts 上游在流式路径拒收 DeepSeek 原生的 adaptive（实测 119 magpie
+        # 网关 stream + adaptive -> 400，非流式反而接受），只认 enabled/disabled；
+        # 它也不需要 output_config，这里按自身格式返回。
+        if _thinking:
+            return {"thinking": {"type": "enabled"}}, _effort or "medium"
+        return {"thinking": {"type": "disabled"}}, None
 
     if _is_deepseek_native(settings.base_url) or _is_deepseek_model(model):
         # DeepSeek v4+ requires thinking.type=adaptive + output_config.effort;

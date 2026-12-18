@@ -87,12 +87,62 @@ def test_float_jitter_is_not_an_event() -> None:
 def test_format_event_marks_closed_position() -> None:
     event = pw.diff_snapshots({"k": _pos(contracts=0.57)}, {})[0]
     title, body = pw.format_event(event, ts_text="2026-11-22T23:10:00+08:00")
-    assert "平仓" in title
-    assert "多" in title
-    assert "0.57 → 0" in body
-    assert "1699.4" in body
-    assert "止盈/止损" in body
-    assert "2026-11-22T23:10:00+08:00" in body
+    assert title == "🏁 [PA 平仓] ETHUSDT 🟢多"
+    assert "**张数**：0.57 → **0**（-0.57 张）" in body
+    assert "**入场均价**：1699.4" in body
+    assert "**备注**：仓位已清空（TP/SL 触发或手动平仓）" in body
+    assert "> 时间：2026-11-22T23:10:00+08:00" in body
+
+
+@pytest.mark.parametrize(
+    "before_qty, after_qty, expected_title, expected_note",
+    [
+        (0.0, 1.17, "📈 [PA 开仓] ETHUSDT 🟢多", "新开仓位"),
+        (1.0, 1.17, "➕ [PA 加仓] ETHUSDT 🟢多", "同向加仓"),
+        (1.17, 0.58, "🎯 [PA 减仓] ETHUSDT 🟢多", "部分平仓"),
+        (0.57, 0.0, "🏁 [PA 平仓] ETHUSDT 🟢多", "仓位已清空"),
+    ],
+)
+def test_format_event_titles_and_notes_for_every_kind(
+    before_qty: float,
+    after_qty: float,
+    expected_title: str,
+    expected_note: str,
+) -> None:
+    before = {"ETHUSDT:long": _pos(contracts=before_qty)} if before_qty > 0 else {}
+    after = {"ETHUSDT:long": _pos(contracts=after_qty)} if after_qty > 0 else {}
+    event = pw.diff_snapshots(before, after)[0]
+    title, body = pw.format_event(event)
+    assert title == expected_title
+    assert expected_note in body
+    assert "**张数**：" in body and "**入场均价**：" in body
+    assert "时间：" not in body
+
+
+def test_format_event_shows_mark_price_only_when_present() -> None:
+    event = pw.diff_snapshots({"k": _pos(contracts=0.57)}, {})[0]
+    assert "参考价" not in pw.format_event(event)[1]
+
+    with_mark = dict(event, mark_price=1712.5)
+    body = pw.format_event(with_mark)[1]
+    assert "**入场均价**：1699.4　**参考价**：1712.5" in body
+
+
+def test_position_watch_does_not_import_trading_or_qt() -> None:
+    import ast
+    import io
+
+    tree = ast.parse(io.open(pw.__file__, encoding="utf-8").read())
+    forbidden = ("pa_agent.trading", "PyQt", "pa_agent.gui")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            assert not any(name.startswith(prefix) for prefix in forbidden), name
 
 
 def test_snapshot_roundtrip_without_temp_leaks(tmp_path: Path) -> None:
@@ -239,8 +289,8 @@ def test_restart_compares_against_disk_snapshot(tmp_path: Path, monkeypatch: pyt
     runner._watch_positions()
 
     assert len(pushed) == 1
-    assert "平仓" in pushed[0][0]
-    assert "1.17 → 0" in pushed[0][1], "停机期间被 TP/SL 打掉的仓位必须在开机第一轮补报"
+    assert "🏁 [PA 平仓]" in pushed[0][0]
+    assert "1.17 → **0**" in pushed[0][1], "停机期间被 TP/SL 打掉的仓位必须在开机第一轮补报"
     assert events.exists()
 
 

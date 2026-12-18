@@ -7,6 +7,8 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QAction, QCloseEvent, QShowEvent
+
+from pa_agent.util.qt_threads import finish_thread, start_tracked
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -316,6 +318,7 @@ class MainWindow(QMainWindow):
         self._chart_refresh_paused = False
         self._pending_submit_after_close = False
         self._pending_force_incremental = False
+        self._pending_arm_after_first_frame: tuple[str, str, int, bool] | None = None
         self._wait_forming_ts: int | None = None
         self._pending_submit_symbol = ""
         self._pending_submit_timeframe = ""
@@ -794,7 +797,7 @@ class MainWindow(QMainWindow):
         self._refresh_loop.frame_ready.connect(self._on_refresh_frame_ready)
         self._refresh_loop.status_changed.connect(self._on_status_update)
 
-        self._refresh_loop.start()
+        start_tracked(self._refresh_loop, name="RefreshLoop")
         logger.info("RefreshLoop started for %s %s",
                     getattr(data_source, "_symbol", "?"),
                     getattr(data_source, "_timeframe", "?"))
@@ -1716,6 +1719,13 @@ class MainWindow(QMainWindow):
         if bars:
             self._last_frame_ready_bars = list(bars)
             self._update_live_price_label(bars)
+            pending_arm = getattr(self, "_pending_arm_after_first_frame", None)
+            if pending_arm is not None:
+                self._pending_arm_after_first_frame = None
+                p_symbol, p_tf, p_count, p_force = pending_arm
+                self._arm_wait_for_bar_close(
+                    p_symbol, p_tf, p_count, force_incremental=p_force
+                )
             from pa_agent.data.bar_close_wait import current_forming_ts
 
             ts = current_forming_ts(
@@ -2129,11 +2139,18 @@ class MainWindow(QMainWindow):
 
         bars_raw = self._bars_for_analysis_submit(bar_count)
         if not bars_raw:
-            logger.warning(
-                "_arm_wait_for_bar_close：bars 为空（RefreshLoop 尚未推送数据？），放弃"
+            # 首帧还没到：登记一次「拿到首帧后重新判断收盘」，由 frame_ready 触发。
+            self._pending_arm_after_first_frame = (
+                symbol,
+                timeframe,
+                bar_count,
+                force_incremental,
             )
-            self._status_bar.showMessage("数据不足，请等待图表刷新后再提交")
-            return False
+            self._status_bar.showMessage("等待首帧K线数据…（到达后将自动判断收盘）")
+            logger.info(
+                "_arm_wait_for_bar_close：bars 为空，已登记首帧后重新判断收盘"
+            )
+            return True
 
         forming_ts = current_forming_ts(
             bars_raw,
@@ -2613,7 +2630,7 @@ class MainWindow(QMainWindow):
         self._demo_replayer.content_token.connect(panel.on_content_token)
         self._demo_replayer.stage2_files_ready.connect(self._on_stage2_files_ready)
         self._demo_replayer.replay_finished.connect(self._on_demo_replay_done)
-        self._demo_replayer.start()
+        start_tracked(self._demo_replayer, name="DemoReplayer")
 
     def _on_demo_replay_done(self) -> None:
         """End demo analysis-in-progress state after replay completes."""
@@ -2670,7 +2687,7 @@ class MainWindow(QMainWindow):
         self._demo_waiting_flow_playback = False
         if self._demo_replayer is not None:
             self._demo_replayer.stop()
-            self._demo_replayer.deleteLater()
+            finish_thread(self._demo_replayer, reason="demo exit")
             self._demo_replayer = None
 
         was_demo = self._demo_mode
@@ -2828,6 +2845,7 @@ class MainWindow(QMainWindow):
                 return  # stale fetch — ignore
             if not _qobject_alive(self):
                 return
+            finish_thread(self._snapshot_fetch_worker, reason="snapshot ready")
             self._snapshot_fetch_worker = None
             if not self._bars_sufficient_for_analysis(bars, bar_count):
                 self._status_bar.showMessage("数据不足，请等待图表刷新后再提交")
@@ -2846,12 +2864,13 @@ class MainWindow(QMainWindow):
                 return  # stale fetch — ignore
             if not _qobject_alive(self):
                 return
+            finish_thread(self._snapshot_fetch_worker, reason="snapshot failed")
             self._snapshot_fetch_worker = None
             self._status_bar.showMessage(msg or "获取K线失败")
 
         worker.bars_ready.connect(_on_bars)
         worker.failed.connect(_on_fail)
-        worker.start()
+        start_tracked(worker, name="SnapshotFetchWorker")
 
     def _start_analysis_with_bars(
         self,
@@ -2898,6 +2917,7 @@ class MainWindow(QMainWindow):
                 return
             if not _qobject_alive(self):
                 return
+            finish_thread(self._prep_worker, reason="prep ready")
             self._prep_worker = None
             self._launch_analysis_worker(
                 symbol=symbol,
@@ -2913,6 +2933,7 @@ class MainWindow(QMainWindow):
                 return
             if not _qobject_alive(self):
                 return
+            finish_thread(self._prep_worker, reason="prep failed")
             self._prep_worker = None
             self._analysis_in_progress = False
             self._update_submit_button_state()
@@ -2921,7 +2942,7 @@ class MainWindow(QMainWindow):
 
         prep.ready.connect(_on_ready)
         prep.failed.connect(_on_failed)
-        prep.start()
+        start_tracked(prep, name="AnalysisPrepWorker")
 
     def _launch_analysis_worker(
         self,
@@ -3033,7 +3054,7 @@ class MainWindow(QMainWindow):
             Qt.ConnectionType.UniqueConnection,
         )
         # Start AI worker before heavy chart/UI work so the UI stays responsive.
-        self._worker.start()
+        start_tracked(self._worker, name="AnalysisWorker")
 
         self._chart_widget.set_frame_now(frame, fit_view=True)
         self._set_chart_refresh_paused(True)
@@ -3984,9 +4005,21 @@ class MainWindow(QMainWindow):
 
         import threading
 
+        # P0.3：把信号棒 ATR14 带进下单流水（取不到就 None）
+        _atr: float | None = None
+        try:
+            _ind = getattr(self, "_last_analysis_frame", None)
+            _arr = list(getattr(getattr(_ind, "indicators", None), "atr14", []) or [])
+            if _arr:
+                _v = float(_arr[0])
+                if _v == _v and _v > 0:
+                    _atr = _v
+        except Exception:  # noqa: BLE001 — 指标缺失不影响交易
+            _atr = None
+
         def _run() -> None:
             try:
-                self._run_auto_trade(inner, symbol, timeframe)
+                self._run_auto_trade(inner, symbol, timeframe, atr=_atr)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("自动交易失败（不影响主流程）: %s", exc)
 
@@ -4048,7 +4081,11 @@ class MainWindow(QMainWindow):
         return opts
 
     def _run_auto_trade(
-        self, decision_inner: dict, symbol: str, timeframe: str
+        self,
+        decision_inner: dict,
+        symbol: str,
+        timeframe: str,
+        atr: float | None = None,
     ) -> None:
         """Evaluate auto-trading for one decision (never raises)."""
         opts = self._auto_trade_options()
@@ -4068,7 +4105,11 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             last_price = None
         outcome = trader.evaluate(
-            decision_inner, symbol=symbol, timeframe=timeframe, last_price=last_price
+            decision_inner,
+            symbol=symbol,
+            timeframe=timeframe,
+            last_price=last_price,
+            atr=atr,
         )
         logger.info(
             "自动交易：executed=%s dry_run=%s reason=%s",
@@ -4134,6 +4175,7 @@ class MainWindow(QMainWindow):
         try:
             self._analysis_in_progress = False
             self._auto_incremental_pending = False
+            finish_thread(self._worker, reason="analysis finished")
             self._worker = None
             self._update_submit_button_state()
 

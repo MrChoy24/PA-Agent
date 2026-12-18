@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 _INST_FALLBACK: dict[str, str] = {}
 
 
+def _format_exc(exc: Exception) -> str:
+    """异常类型 + 非空消息；避免 ReadTimeout("") 只剩一个冒号。"""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def _is_missing_instrument(exc: BaseException) -> bool:
     """OKX 的「这个 instId 不存在」错误（51001 / Instrument ID does not exist）。"""
     text = str(exc)
@@ -139,8 +145,19 @@ class OKXSource(DataSource):
             self._client_obj = httpx.Client(
                 timeout=httpx.Timeout(self._timeout_s, connect=_CONNECT_TIMEOUT_S),
                 follow_redirects=True,
+                limits=httpx.Limits(keepalive_expiry=30.0),
             )
         return self._client_obj
+
+    def _drop_client(self) -> None:
+        """Close and discard the HTTP client so the next request rebuilds it."""
+        if self._client_obj is not None:
+            try:
+                self._client_obj.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("OKX client close error: %s", _format_exc(exc))
+            finally:
+                self._client_obj = None
 
     def _reset_cache(self) -> None:
         self._cache_bars = []
@@ -158,14 +175,15 @@ class OKXSource(DataSource):
         now = time.monotonic()
         if now < _HOST_RETRY_AFTER:
             return endpoints.okx_hosts()[0]
-        client = self._client()
         last_error = ""
         for host in endpoints.okx_hosts():
             try:
+                client = self._client()
                 resp = client.get(f"{host}/api/v5/public/time", timeout=_PROBE_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001 — 逐个主机降级
-                last_error = f"{host}: {exc}"
-                logger.debug("OKX host %s unreachable: %s", host, exc)
+                self._drop_client()
+                last_error = f"{host}: {_format_exc(exc)}"
+                logger.debug("OKX host %s unreachable: %s", host, _format_exc(exc))
                 continue
             if resp.status_code == 200:
                 self._host = host
@@ -198,8 +216,9 @@ class OKXSource(DataSource):
                     f"{host}{path}", params=params, headers=headers
                 )
             except Exception as exc:  # noqa: BLE001
-                tried.append(f"{host}: {exc}")
-                logger.debug("OKX request to %s failed: %s", host, exc)
+                self._drop_client()
+                tried.append(f"{host}: {_format_exc(exc)}")
+                logger.debug("OKX request to %s failed: %s", host, _format_exc(exc))
                 continue
             if resp.status_code == 200:
                 self._host = host

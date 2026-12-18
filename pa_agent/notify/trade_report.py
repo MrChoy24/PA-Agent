@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from pa_agent.config.settings import Settings
-    from pa_agent.trading.auto_trader import AutoTradeOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -201,28 +200,17 @@ def _notify_unconfirmed_resume(
 
         symbol = str(report.get("symbol") or "")
         side = "做多" if str(report.get("position_side") or "") == "long" else "做空"
-        protections = report.get("protections") or ()
-        total = len(protections)
-        # 保护单可能是 dict，也可能是 ProtectionOrder 对象（notify 层不 import 交易层）
-        ok_count = sum(
-            1
-            for item in protections
-            if bool(item.get("ok") if isinstance(item, dict) else getattr(item, "ok", False))
-        )
-        if total == 0:
-            ok_count = int(report.get("ok_count") or 0)
+        title = f"⚠️ [PA 未确认成交] {symbol or '—'} {side}"
+
         lines = [
-            f"### ⚠️ 保护单已补挂，但未确认成交（{symbol or '—'}）",
-            "",
-            "> 交易所没能回报这笔委托的成交状态，本次保护单是按**当前持仓**挂的。",
-            "> 请到交易所核对：委托是否成交、持仓数量与止损价位是否匹配。",
-            "",
-            f"- 方向：{side}",
-            f"- 持仓数量：{report.get('qty') or 0}",
-            f"- 参考均价：{report.get('entry_price') or 0}",
-            f"- 委托号：{report.get('order_id') or '—'}",
-            f"- 保护单：{ok_count}/{total} 条已挂" if total else f"- 保护单：{ok_count} 条已挂",
+            f"- **方向**：{side}　**数量**：{report.get('qty') or 0}",
+            f"- **参考均价**：{dingtalk_notifier._fmt_price(report.get('entry_price'))}"
+            f"　**委托号**：{report.get('order_id') or '—'}",
         ]
+
+        # 保护单逐腿状态（紧凑：图标 + 类别 + 价格）
+        protections = report.get("protections") or ()
+        leg_parts: list[str] = []
         for item in protections:
             if isinstance(item, dict):
                 kind = str(item.get("kind") or "")
@@ -233,10 +221,18 @@ def _notify_unconfirmed_resume(
                 ok_flag = bool(getattr(item, "ok", False))
                 price = getattr(item, "trigger_price", None)
             label = _PROTECT_KIND_LABELS.get(kind, kind or "—")
-            state = "已挂" if ok_flag else "失败"
-            lines.append(f"    - {label}：{state} @ {price or '—'}")
+            icon = "✅" if ok_flag else "❌"
+            leg_parts.append(f"{icon} {label} {dingtalk_notifier._fmt_price(price)}")
+        if leg_parts:
+            lines.append(f"- **保护单**：{' / '.join(leg_parts)}")
+        else:
+            ok_count = int(report.get("ok_count") or 0)
+            lines.append(f"- **保护单**：{ok_count} 条已挂")
+
+        lines.append("")
+        lines.append("> ⚠️ 交易所未回报成交状态，请人工核对：委托是否成交、持仓数量与止损价位是否匹配。")
         return dingtalk_notifier.send_markdown(
-            f"未确认成交（{symbol or '—'}）",
+            title,
             "\n".join(lines),
             settings=settings,
             # 2026-11-17 审计 P2-9：这是订单相关告警，必须打 order=True，
@@ -259,7 +255,7 @@ def notify_protection_failure(
     ``report`` 是 :attr:`pa_agent.trading.auto_trader.AutoTrader.last_resume_failure`
     （一个 dict）。这不是「成交回报」，而是**裸奔告警**：屏幕上写着止损 1844，
     交易所里其实一张条件单都没有，出问题就是无上限亏损，所以它必须比成交回报
-    更响（标题带「⚠️ 保护单未挂上」）。
+    更响（标题带「🚨 止损缺失」，比成交更醒目）。
 
     放在本模块而不是 ``dingtalk_notifier``：判断「该不该发」的逻辑要和成交回报
     放一起，避免调用方各写一套。真正的发送仍走 ``send_markdown``。
@@ -282,27 +278,23 @@ def notify_protection_failure(
         final = bool(report.get("final"))
         reasons = [str(r) for r in (report.get("reasons") or []) if str(r).strip()]
 
+        title = f"🚨 [PA 止损缺失] {symbol} {side_text}"
         lines = [
-            f"#### ⚠️ 保护单未挂上（{symbol}）",
-            "",
-            f"- 交易对：{symbol}（{venue or report.get('venue') or '—'}）",
-            f"- 方向：{side_text}　数量：{dingtalk_notifier._fmt(report.get('qty'))}",
-            f"- 成交均价：{dingtalk_notifier._fmt_price(report.get('entry_price'))}",
-            f"- 委托号：{report.get('order_id') or '—'}",
-            f"- 尝试次数：第 {attempts} 次" + ("（已放弃自动重试）" if final else "（下一轮继续重试）"),
-            "",
+            f"- **方向**：{side_text}　**数量**：{dingtalk_notifier._fmt(report.get('qty'))}",
+            f"- **成交均价**：{dingtalk_notifier._fmt_price(report.get('entry_price'))}"
+            f"　**委托号**：{report.get('order_id') or '—'}",
+            f"- **重试**：第 {attempts} 次" + ("（已放弃自动重试）" if final else "（下一轮继续重试）"),
         ]
         if reasons:
-            lines.append("**交易所拒绝原因**")
-            lines.extend(f"- {r}" for r in reasons[:6])
-            lines.append("")
+            lines.append(f"- **拒绝原因**：{'；'.join(reasons[:4])}")
+        lines.append("")
         if final:
-            lines.append("> ❗ 仓位当前**没有止损/止盈**保护，请立即人工平仓或手动挂保护单。")
+            lines.append("> 🚨 仓位当前**没有止损/止盈**保护，请立即人工平仓或手动挂保护单！")
         else:
-            lines.append("> 该仓位暂时没有保护单，程序会自动重试；若持续失败请人工介入。")
+            lines.append("> ⚠️ 仓位暂时无保护单，程序会自动重试；若持续失败请人工介入手动挂单。")
 
         return dingtalk_notifier.send_markdown(
-            f"保护单未挂上（{symbol}）",
+            title,
             "\n".join(lines),
             settings=settings,
             # 2026-11-17 审计 P2-9：裸奔告警属于订单类，必须打 order=True，

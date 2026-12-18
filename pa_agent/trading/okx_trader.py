@@ -101,6 +101,12 @@ _HOSTS: tuple[str, ...] = (
 # 可用环境变量 PA_AGENT_OKX_HOSTS 追加）。
 
 
+def _format_exc(exc: Exception) -> str:
+    """异常类型 + 非空消息；避免 PoolTimeout("") 只剩一个冒号。"""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def _host_candidates(known: str) -> list[str]:
     """当前可用的 OKX 主机，已确认过的 *known* 排在最前。"""
     hosts = list(endpoints.okx_hosts())
@@ -245,8 +251,13 @@ class OKXTrader:
             self._client_obj = httpx.Client(
                 timeout=self._timeout_s,
                 follow_redirects=True,
+                limits=httpx.Limits(keepalive_expiry=30.0),
             )
         return self._client_obj
+
+    def _drop_client(self) -> None:
+        """Close and discard the HTTP client so the next request rebuilds it."""
+        self.close()
 
     def close(self) -> None:
         """Release the underlying HTTP client (safe to call twice)."""
@@ -333,11 +344,6 @@ class OKXTrader:
         if signed and not self._has_credentials():
             return None, "未填写 OKX API Key/Secret/Passphrase"
 
-        try:
-            client = self._client()
-        except Exception as exc:  # noqa: BLE001 — httpx 缺失
-            return None, f"httpx 未安装 — 请执行: pip install httpx（{exc}）"
-
         method = method.upper()
 
         # 组装 requestPath（GET 的查询串也算在签名里）
@@ -379,6 +385,10 @@ class OKXTrader:
         for host in candidates:
             if not host:
                 continue
+            try:
+                client = self._client()
+            except Exception as exc:  # noqa: BLE001 — httpx 缺失
+                return None, f"httpx 未安装 — 请执行: pip install httpx（{exc}）"
             # 本地节流：同一个进程里所有 OKX 请求共用一个令牌桶，
             # 把「一秒几十个请求」这类尖峰抹平，避免撞上交易所限频。
             throttle.acquire("okx")
@@ -391,8 +401,15 @@ class OKXTrader:
                     content=body_text.encode("utf-8") if body_text else None,
                 )
             except Exception as exc:  # noqa: BLE001
-                tried.append(f"{host}: {exc}")
-                logger.warning("OKX %s %s failed on %s: %s", method, path, host, exc)
+                self._drop_client()
+                tried.append(f"{host}: {_format_exc(exc)}")
+                logger.warning(
+                    "OKX %s %s failed on %s: %s",
+                    method,
+                    path,
+                    host,
+                    _format_exc(exc),
+                )
                 continue
 
             try:

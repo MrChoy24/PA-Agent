@@ -133,17 +133,56 @@ def test_report_contains_every_field_the_user_asked_for(captured):
     assert captured[0]["action"] == "钉钉成交回报"
 
     body = _body(captured)
-    assert "实盘成交" in body
-    assert "OKX" in body and "合约" in body and "全仓 10x" in body
+    assert "[PA 成交]" in body
+    assert captured[0]["payload"]["markdown"]["title"] == "✅ [PA 成交] ETH-USDT-SWAP 🟢 做多"
+    # 账户行：交易所 + 市场 + 模式/杠杆
+    assert "**账户**：OKX 合约 · 全仓 10x" in body
     assert "ETH-USDT-SWAP" in body
     assert "做多" in body
-    # 开仓价（成交均价，不是决策入场价）
-    assert "1931.44" in body
-    # 下单金额：名义 + 保证金
-    assert "15" in body and "1.5" in body
-    # 下单时间 / 委托号
-    assert "下单时间" in body
-    assert "4095060557604589568" in body
+    # 均价（成交均价，不是决策入场价）与数量
+    assert "**均价**：**1931.44**　**数量**：0.0078" in body
+    # 金额：名义 + 保证金
+    assert "名义 15 U" in body and "保证金 1.5 U" in body
+    # 底部元信息：订单类型 / 委托号
+    assert "> MARKET · 单号 4095060557604589568 · " in body
+    non_empty = [line for line in body.splitlines() if line.strip()]
+    assert len(non_empty) <= 7, "成交回报应压到一屏高密度信息"
+
+
+def test_trade_markdown_protection_legs_are_ordered_and_compact():
+    from pa_agent.trading.common import ProtectionOrder
+
+    legs = (
+        ProtectionOrder(kind=PROTECT_TAKE_PROFIT_2, ok=True, trigger_price=2050.0,
+                        qty=0.002, order_id="333", message=""),
+        ProtectionOrder(kind=PROTECT_STOP_LOSS, ok=True, trigger_price=1900.0,
+                        qty=0.0078, order_id="111", message=""),
+        ProtectionOrder(kind=PROTECT_TAKE_PROFIT_1, ok=True, trigger_price=2000.0,
+                        qty=0.0039, order_id="222", message=""),
+    )
+    title, body = dingtalk_notifier._build_trade_markdown(
+        venue="okx",
+        symbol="ETH-USDT-SWAP",
+        order_id="42",
+        side="SELL",
+        order_type="MARKET",
+        fill_price=1950.0,
+        qty=0.0078,
+        notional_usdt=15.0,
+        margin_usdt=1.5,
+        leverage=10,
+        margin_mode="cross",
+        market_type="futures",
+        executed_at="2026-12-18 12:00:00",
+        protections=legs,
+    )
+    assert title == "✅ [PA 成交] ETH-USDT-SWAP 🔴 做空"
+    assert body.index("✅ 止损：**1900**") < body.index("✅ TP1：**2000**") < body.index(
+        "✅ TP2：**2050**"
+    )
+    assert "🛡 止盈止损保护单" in body
+    assert "未提交保护单" not in body
+    assert "> MARKET · 单号 42 · 2026-12-18 12:00:00" in body
 
 
 def test_report_lists_protection_orders(captured):
@@ -160,9 +199,9 @@ def test_report_lists_protection_orders(captured):
     ) is True
 
     body = _body(captured)
-    assert "止损：1906.96 已挂（111）" in body
-    assert "TP1：1945.48 已挂（222）" in body
-    assert "TP2" in body and "未挂" in body and "最小下单张数" in body
+    assert "✅ 止损：**1906.96**" in body
+    assert "✅ TP1：**1945.48**" in body
+    assert "❌ TP2" in body and "最小下单张数" in body
 
 
 def test_report_warns_when_no_protection_orders(captured):
@@ -190,10 +229,11 @@ def test_pending_trigger_report_says_not_filled_yet(captured):
     ) is True
 
     body = _body(captured)
-    assert "计划委托已挂" in body
-    assert "1930" in body
-    assert "尚未成交" in body
+    assert captured[0]["payload"]["markdown"]["title"] == "🕒 [PA 挂单] ETH-USDT-SWAP 🟢 做多"
+    assert "**触发价**：1930（待触发）　**类型**：TRIGGER" in body
+    assert "待触发" in body
     assert "触发成交后自动补挂" in body
+    assert "未提交保护单" not in body
 
 
 # ── 开关 ──────────────────────────────────────────────────────────────────────
@@ -262,7 +302,7 @@ def test_trigger_resumed_report_uses_position_fill_price(captured):
     body = _body(captured)
     assert "1925.99" in body
     assert "做多" in body
-    assert "止损：1833.5 已挂（333）" in body
+    assert "✅ 止损：**1833.5**" in body
     assert "2026-11-14 01:00:00" in body
 
 
@@ -323,11 +363,17 @@ def test_unconfirmed_resume_sends_a_check_reminder_not_a_fill_report(captured):
 
     assert captured[0]["action"] != "钉钉成交回报"
     body = _body(captured)
-    assert "未确认成交" in body
+    assert "[PA 未确认成交]" in body
+    assert captured[0]["payload"]["markdown"]["title"] == "⚠️ [PA 未确认成交] ETH-USDT-SWAP 做多"
     assert "ETH-USDT-SWAP" in body
+    # 4 行核心信息：方向/数量、参考均价/委托号、保护单逐腿状态、人工核对提示
+    assert "**方向**：做多　**数量**：0.055" in body
+    assert "**参考均价**：1816.66　**委托号**：4105634441777123328" in body
     assert "4105634441777123328" in body
-    assert "止损：失败" in body
-    assert "TP1：已挂" in body
+    # 保护单逐腿状态：止损失败、TP1 已挂
+    assert "❌ 止损 1800.63" in body
+    assert "✅ TP1 1824.14" in body
+    assert "人工核对" in body
 
 
 def test_confirmed_resume_still_sends_the_fill_report(captured):
@@ -364,9 +410,12 @@ def test_protection_failure_is_pushed_with_exchange_reasons(captured):
     assert trade_report.notify_protection_failure(_failure_report(), venue="okx") is True
 
     body = _body(captured)
-    assert "保护单未挂上" in body
+    assert captured[0]["payload"]["markdown"]["title"] == "🚨 [PA 止损缺失] ETH-USDT-SWAP 做空"
+    assert "[PA 止损缺失]" in body
     assert "ETH-USDT-SWAP" in body
     assert "做空" in body
+    assert "**方向**：做空　**数量**：0.82" in body
+    assert "**成交均价**：1819.47　**委托号**：4095" in body
     assert "51023" in body, "交易所拒绝原因必须原样带出"
     assert "第 1 次" in body
     assert "下一轮继续重试" in body
@@ -472,3 +521,25 @@ def test_trade_report_module_has_no_gui_or_qt_imports():
     src = io.open(trade_report.__file__, encoding="utf-8").read()
     assert "PyQt" not in src
     assert "pa_agent.gui" not in src
+
+
+def test_notify_layer_never_imports_trading_or_qt():
+    """notify 层不得 import pa_agent.trading / PyQt / GUI（含 TYPE_CHECKING）."""
+    import ast
+    from pathlib import Path
+
+    notify_dir = Path(dingtalk_notifier.__file__).resolve().parent
+    forbidden = ("pa_agent.trading", "PyQt", "pa_agent.gui")
+    for path in sorted(notify_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                assert not any(name.startswith(prefix) for prefix in forbidden), (
+                    f"{path.name}: {name}"
+                )

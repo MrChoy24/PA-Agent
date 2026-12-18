@@ -77,6 +77,10 @@ def shadow_config(settings: Settings | None = None) -> ShadowConfig:
         from pa_agent.config.paths import SETTINGS_JSON_PATH
 
         settings = load_settings(SETTINGS_JSON_PATH)
+    # 影子要测「真实提示词能不能被免费池吃下」，不能被生产用的 32k 本地估算闸门
+    # 提前判死（那会让 calls 永远是 0）。只在本进程放大，生产默认值不变。
+    os.environ.setdefault("PA_AGENT_FREE_CONTEXT_WINDOW_TOKENS", "2000000")
+    os.environ.setdefault("PA_AGENT_FREE_OUTPUT_BUDGET_TOKENS", "64000")
     general = settings.general
     return ShadowConfig(
         rounds=_env_int("PA_AGENT_SHADOW_ROUNDS", DEFAULT_ROUNDS, minimum=1, maximum=MAX_ROUNDS),
@@ -112,6 +116,7 @@ def shadow_settings(settings: Settings, cfg: ShadowConfig) -> Settings:
     provider.api_key = DUMMY_API_KEY
     provider.api_key_encrypted = ""
     provider.fallbacks = []
+    provider.shadow_lane = True
     provider.backup_glm_api_key = ""
     provider.backup_glm_enabled = False
     return settings.model_copy(update={"provider": provider})

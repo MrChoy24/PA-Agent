@@ -117,6 +117,29 @@ def test_sensenova_thinking_uses_enabled_disabled_not_adaptive():
     assert effort2 is None
 
 
+def test_codearts_thinking_uses_enabled_disabled_not_adaptive():
+    """CodeArts 流式路径拒收 DeepSeek 原生的 adaptive（119 实测 400），
+    必须改用它接受的 enabled/disabled，且不发送 output_config。
+    模型名仍含 deepseek，不能落到 DeepSeek 原生分支。"""
+    from pa_agent.ai.deepseek_client import _resolve_thinking_params
+
+    settings = _make_settings()
+    settings.base_url = "http://172.17.0.1:3425/v1"
+    settings.model = "codearts/deepseek-v4.1-flash-1017"
+    settings.thinking = True
+    settings.reasoning_effort = "high"
+
+    extra, effort = _resolve_thinking_params(settings, thinking=True, reasoning_effort="high")
+    assert extra == {"thinking": {"type": "enabled"}}
+    assert "adaptive" not in str(extra)
+    assert "output_config" not in extra
+    assert effort == "high"
+
+    extra2, effort2 = _resolve_thinking_params(settings, thinking=False, reasoning_effort="high")
+    assert extra2 == {"thinking": {"type": "disabled"}}
+    assert effort2 is None
+
+
 def test_completion_max_tokens_unknown_gateway_global_cap():
     settings = _make_settings()
     settings.base_url = "https://api.example-proxy.com/v1"

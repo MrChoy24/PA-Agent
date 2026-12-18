@@ -238,7 +238,9 @@ def env_fallbacks(*, default_key: str = "") -> list[Any]:
     return entries
 
 
-def combined_fallback_chain(provider: Any, settings: Any = None) -> list[Any]:
+def combined_fallback_chain(
+    provider: Any, settings: Any = None, *, include_env: bool = True
+) -> list[Any]:
     """派生链 + 用户自定义备用，按顺序去重合并。
 
     ``provider.fallbacks`` 在前（方舟池、GLM），用户自定义项接在后面，
@@ -250,7 +252,11 @@ def combined_fallback_chain(provider: Any, settings: Any = None) -> list[Any]:
     # 环境变量里写了备用池就以它为准，整段替换（派生链与 ai_backups 都不再参与）。
     # 理由：用户既然在 .env 里列了清单，链上再混进 settings.json 的旧条目，
     # 现场就没人说得清最终顺序了。
-    env_entries = env_fallbacks(default_key=str(getattr(provider, "api_key", "") or "").strip())
+    env_entries = (
+        env_fallbacks(default_key=str(getattr(provider, "api_key", "") or "").strip())
+        if include_env
+        else []
+    )
     if env_entries:
         chain: list[Any] = []
         seen: set[tuple[str, str]] = set()

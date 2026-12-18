@@ -470,3 +470,40 @@ def test_position_side_follows_the_order_direction_not_the_panel() -> None:
 
     assert trader._resolve_position_side("SELL") == "short"
     assert trader._resolve_position_side("BUY") == "long"
+
+
+# ── P0.3 计划度量字段 ────────────────────────────────────────────────────────
+def _last_record(log_path: Path) -> dict[str, Any]:
+    line = log_path.read_text(encoding="utf-8").strip().splitlines()[-1]
+    return json.loads(line)
+
+
+def test_record_contains_planned_metrics(log_path: Path) -> None:
+    out = _trader(log_path).evaluate(
+        _decision(), symbol="BTCUSDT", timeframe="15m", last_price=60000.0, atr=1000.0
+    )
+    assert out.executed is True
+    rec = _last_record(log_path)
+    assert rec["entry_price_planned"] == 60000.0
+    assert rec["stop_loss_price"] == 58000.0
+    assert rec["take_profit_price"] == 64000.0
+    assert rec["sl_distance"] == 2000.0
+    assert rec["atr_at_signal"] == 1000.0
+    assert rec["sl_atr_ratio"] == 2.0
+    assert rec["planned_rr"] == 2.0
+    assert rec["confidence"] == 75
+    assert "risk_usdt" in rec and "risk_pct_of_notional" in rec
+    if rec["notional_usdt"] > 0:
+        assert rec["risk_usdt"] > 0
+        assert 0 < rec["risk_pct_of_notional"] < 100
+
+
+def test_record_metrics_zero_when_atr_missing(log_path: Path) -> None:
+    out = _trader(log_path).evaluate(
+        _decision(), symbol="BTCUSDT", timeframe="15m", last_price=60000.0
+    )
+    assert out.executed is True
+    rec = _last_record(log_path)
+    assert rec["atr_at_signal"] == 0.0
+    assert rec["sl_atr_ratio"] == 0.0
+    assert rec["planned_rr"] == 2.0

@@ -252,16 +252,6 @@ def _truncate(text: str, max_len: int = 600) -> str:
     return text[:max_len] + "…"
 
 
-def _direction_label(order_dir: str) -> str:
-    """根据方向返回带 emoji 的方向标签."""
-    d = (order_dir or "").lower()
-    if any(k in d for k in ("bull", "多", "long", "buy")):
-        return "🟢 做多"
-    if any(k in d for k in ("bear", "空", "short", "sell")):
-        return "🔴 做空"
-    return f"📊 {order_dir}"
-
-
 def _to_plain_text(text: str) -> str:
     """把 markdown 粗转成纯文本（msg_type=text 时使用）."""
     lines: list[str] = []
@@ -307,13 +297,40 @@ def _build_payload(
     return body
 
 
+def _direction_side(order_dir: str) -> tuple[str, str]:
+    """方向 → (emoji, 中文方向)，用于标题一眼识别多/空."""
+    d = (order_dir or "").lower()
+    if any(k in d for k in ("bull", "多", "long", "buy")):
+        return "🟢", "做多"
+    if any(k in d for k in ("bear", "空", "short", "sell")):
+        return "🔴", "做空"
+    return "📊", _fmt(order_dir)
+
+
+def _clean_reasoning(value: Any) -> str:
+    """折叠多余空白与空行，便于放进引用块单行展示（避免长篇空行刷屏）."""
+    return " ".join(str(value or "").split())
+
+
+def _planned_rr(dec: dict) -> float | None:
+    """按 entry/stop/tp 计算计划盈亏比；算不出正 RR 时返回 None（不显示）."""
+    entry = _safe_float(dec.get("entry_price"))
+    stop = _safe_float(dec.get("stop_loss_price"))
+    tp = _safe_float(dec.get("take_profit_price"))
+    risk = abs(entry - stop)
+    if entry <= 0 or stop <= 0 or tp <= 0 or risk <= 0:
+        return None
+    rr = abs(tp - entry) / risk
+    return rr if rr > 0 else None
+
+
 def _build_order_markdown(
     decision_inner: dict,
     stage2_full: dict,
     symbol: str,
     timeframe: str,
 ) -> tuple[str, str]:
-    """构建下单信号的 (title, markdown_text)."""
+    """构建下单信号的 (title, markdown_text)（挂单及分析，一屏看完）."""
     dec = decision_inner or {}
     stage2 = stage2_full or {}
     ncp: dict = stage2.get("next_cycle_prediction") or {}
@@ -329,27 +346,28 @@ def _build_order_markdown(
     if raw_win_rate is None or raw_win_rate == "":
         raw_win_rate = dec.get("estimated_win_rate")
     win_rate = _fmt(raw_win_rate)
-    reasoning = _truncate(str(dec.get("reasoning") or "").strip(), 600)
+    reasoning = _truncate(_clean_reasoning(dec.get("reasoning")), 200)
 
-    title = f"🚨 PA Agent 下单信号 — {symbol} {timeframe}"
+    emoji, side_text = _direction_side(order_dir)
+    title = f"{emoji} [PA 信号] {symbol} {timeframe} {side_text}"
+    if order_type and order_type != "—":
+        title += f" · {order_type}"
 
     lines = [
         f"#### {title}",
-        f"- **品种**：{symbol}",
-        f"- **周期**：{timeframe}",
-        f"- **下单类型**：{order_type}",
-        f"- **方向**：{_direction_label(order_dir)}",
-        f"- **入场价**：{entry}",
-        f"- **止损**：{stop}",
-        f"- **TP1**：{tp}",
-        f"- **TP2**：{tp2}",
-        f"- **置信度**：{trade_conf}",
-        f"- **预估胜率**：{win_rate}",
+        f"- **入场**：{entry}　**止损**：{stop}",
     ]
+
+    tp_line = f"- **TP1**：{tp}　**TP2**：{tp2}"
+    rr = _planned_rr(dec)
+    if rr is not None:
+        tp_line += f"　**RR**：1:{rr:.2f}"
+    lines.append(tp_line)
+    lines.append(f"- **置信度**：{trade_conf}　**胜率**：{win_rate}")
 
     if reasoning:
         lines.append("")
-        lines.append(f"**📝 决策理由**：{reasoning}")
+        lines.append(f"> 📝 {reasoning}")
 
     probs: dict = ncp.get("probabilities") or {}
     if probs:
@@ -360,11 +378,10 @@ def _build_order_markdown(
     else:
         next_cycle = ""
     if next_cycle:
-        lines.append("")
-        lines.append(f"**🔮 下一个市场周期预期**：{next_cycle}")
-        ncp_reasoning = _truncate(str(ncp.get("reasoning") or "").strip(), 400)
+        lines.append(f"- **🔮 下周期**：{next_cycle}")
+        ncp_reasoning = _truncate(_clean_reasoning(ncp.get("reasoning")), 100)
         if ncp_reasoning:
-            lines.append(ncp_reasoning)
+            lines.append(f"> {ncp_reasoning}")
 
     return title, "\n".join(lines)
 
@@ -692,18 +709,48 @@ def _fmt_money(value: Any) -> str:
     return f"{num:.4f}".rstrip("0").rstrip(".")
 
 
-def _side_label(side: str) -> str:
-    """BUY/SELL → 带 emoji 的中文方向."""
+def _side_short(side: str) -> str:
+    """BUY/SELL → 简洁的「emoji + 中文」方向（成交/挂单标题用）."""
     s = (side or "").strip().upper()
     if s == "BUY":
-        return "🟢 做多（BUY）"
+        return "🟢 做多"
     if s == "SELL":
-        return "🔴 做空（SELL）"
+        return "🔴 做空"
     return _fmt(side)
 
 
 _MARKET_LABELS = {"spot": "现货", "futures": "合约"}
 _MODE_LABELS = {"cross": "全仓", "isolated": "逐仓"}
+
+#: 保护腿展示顺序：止损 → TP1 → TP2
+_PROTECT_LEG_ORDER = {"stop_loss": 0, "take_profit_1": 1, "take_profit_2": 2}
+
+
+def _protect_leg_field(leg: Any, name: str, default: Any = None) -> Any:
+    """保护单可能是 dict 也可能是对象，统一取值（notify 层不 import 交易层）."""
+    if isinstance(leg, dict):
+        return leg.get(name, default)
+    return getattr(leg, name, default)
+
+
+def _protection_legs_lines(legs: Any) -> list[str]:
+    """把保护腿压成「状态图标 + 类别 + 价格」的紧凑行，按止损→TP1→TP2 排序."""
+    ordered = sorted(
+        list(legs or []),
+        key=lambda leg: _PROTECT_LEG_ORDER.get(str(_protect_leg_field(leg, "kind", "") or ""), 9),
+    )
+    out: list[str] = []
+    for leg in ordered:
+        kind = str(_protect_leg_field(leg, "kind", "") or "")
+        ok = bool(_protect_leg_field(leg, "ok", False))
+        price = _fmt_price(_protect_leg_field(leg, "trigger_price", 0))
+        label = _PROTECT_KIND_LABELS.get(kind, kind or "保护单")
+        if ok:
+            out.append(f"- ✅ {label}：**{price}**")
+        else:
+            reason = _truncate(str(_protect_leg_field(leg, "message", "") or "").strip(), 60)
+            out.append(f"- ❌ {label}：**{price}**（{reason or '未知原因'}）")
+    return out
 
 
 def _build_trade_markdown(
@@ -725,66 +772,54 @@ def _build_trade_markdown(
     pending_trigger: bool = False,
     trigger_price: Any = None,
 ) -> tuple[str, str]:
-    """构建实盘成交回报的 (title, markdown_text)."""
+    """构建实盘成交 / 计划委托挂单的 (title, markdown_text)（高密度、一屏看完）."""
     venue_label = "OKX" if (venue or "").lower() == "okx" else (
         "Binance" if (venue or "").lower() == "binance" else _fmt(venue)
     )
     market_label = _MARKET_LABELS.get((market_type or "").lower(), _fmt(market_type))
     mode_label = _MODE_LABELS.get((margin_mode or "").lower(), _fmt(margin_mode))
     lev = int(_safe_float(leverage) or 1)
+    side_short = _side_short(side)
 
     if pending_trigger:
-        title = f"🕒 PA Agent 计划委托已挂 — {symbol}"
+        title = f"🕒 [PA 挂单] {symbol} {side_short}"
     else:
-        title = f"✅ PA Agent 实盘成交 — {symbol}"
+        title = f"✅ [PA 成交] {symbol} {side_short}"
 
     lines = [f"#### {title}"]
 
-    venue_line = f"{venue_label} · {market_label}"
-    if market_label == "合约":
-        venue_line += f" · {mode_label} {lev}x"
-    lines.append(f"- **交易所**：{venue_line}")
-    lines.append(f"- **交易对**：{_fmt(symbol)}")
-    lines.append(f"- **方向**：{_side_label(side)}")
-
     if pending_trigger:
-        lines.append(f"- **触发价**：{_fmt_price(trigger_price)}（尚未成交）")
+        lines.append(
+            f"- **触发价**：{_fmt_price(trigger_price)}（待触发）　**类型**：{_fmt(order_type)}"
+        )
     else:
-        lines.append(f"- **开仓价（成交均价）**：{_fmt_price(fill_price)}")
-        lines.append(f"- **数量**：{_fmt_price(qty)}")
+        lines.append(f"- **均价**：**{_fmt_price(fill_price)}**　**数量**：{_fmt_price(qty)}")
         notional_text = _fmt_money(notional_usdt)
         margin_text = _fmt_money(margin_usdt)
         if market_label == "合约" and margin_text != "—":
-            lines.append(f"- **下单金额**：名义 {notional_text} USDT（保证金 {margin_text} USDT）")
+            lines.append(f"- **金额**：名义 {notional_text} U（保证金 {margin_text} U）")
         else:
-            lines.append(f"- **下单金额**：{notional_text} USDT")
+            lines.append(f"- **金额**：{notional_text} U")
 
-    lines.append(f"- **下单时间**：{_fmt(executed_at)}")
-    lines.append(f"- **订单类型**：{_fmt(order_type)}")
-    lines.append(f"- **委托号**：{_fmt(order_id)}")
+    venue_line = f"{venue_label} {market_label}"
+    if market_label == "合约":
+        venue_line += f" · {mode_label} {lev}x"
+    lines.append(f"- **账户**：{venue_line}")
 
     legs = list(protections or [])
     if legs:
         lines.append("")
-        lines.append("**🛡 保护单（交易所侧）**")
-        for leg in legs:
-            kind = str(getattr(leg, "kind", "") or "")
-            ok = bool(getattr(leg, "ok", False))
-            price = _fmt_price(getattr(leg, "trigger_price", 0))
-            label = _PROTECT_KIND_LABELS.get(kind, kind or "保护单")
-            if ok:
-                oid = str(getattr(leg, "order_id", "") or "")
-                suffix = f"（{oid}）" if oid else ""
-                lines.append(f"- {label}：{price} 已挂{suffix}")
-            else:
-                reason = _truncate(str(getattr(leg, "message", "") or "").strip(), 120)
-                lines.append(f"- {label}：{price} ⚠ 未挂：{reason or '未知原因'}")
+        lines.append("**🛡 止盈止损保护单**")
+        lines.extend(_protection_legs_lines(legs))
     elif pending_trigger:
         lines.append("")
-        lines.append("**🛡 保护单**：计划委托尚未触发，触发成交后自动补挂止损 / TP1 / TP2。")
+        lines.append("- 🛡 保护单：待触发成交后自动补挂 SL / TP1 / TP2")
     else:
         lines.append("")
-        lines.append("**🛡 保护单**：本次未提交保护单（未启用或决策缺止盈止损价），请人工核对持仓。")
+        lines.append("> ⚠️ **未提交保护单**，请立即人工核对止损！")
+
+    lines.append("")
+    lines.append(f"> {_fmt(order_type)} · 单号 {_fmt(order_id)} · {_fmt(executed_at)}")
 
     return title, "\n".join(lines)
 

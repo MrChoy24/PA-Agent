@@ -617,7 +617,9 @@ class AIStreamPanel(QWidget):
         self._worker.error.connect(self._on_reply_error)
         self._worker.finished.connect(lambda *_: self._on_worker_done())
         self._worker.error.connect(lambda *_: self._on_worker_done())
-        self._worker.start()
+        from pa_agent.util.qt_threads import start_tracked
+
+        start_tracked(self._worker, name="AiStreamChatWorker")
 
     def _on_reply_done(self, content: str, reasoning: str, cache_hit_pct: float) -> None:
         if reasoning and self._reasoning_chars == 0:

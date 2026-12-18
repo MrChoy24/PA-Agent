@@ -1876,8 +1876,11 @@ class TwoStageOrchestrator:
             # 派生链（方舟池 / GLM）在前，用户手填的备用接口接在后面。
             from pa_agent.ai.extra_providers import combined_fallback_chain
 
+            chain_provider = self._provider()
             provider_fallback_chain = combined_fallback_chain(
-                self._provider(), self._settings
+                chain_provider,
+                self._settings,
+                include_env=not bool(getattr(chain_provider, "shadow_lane", False)),
             )
         else:
             provider_fallback_chain = []

@@ -38,6 +38,9 @@ class AIProviderSettings(BaseModel):
     name: str = ""
     #: 是否参与尝试（只有「备用 AI 提供商」列表里的条目会用到）。
     enabled: bool = True
+    #: 影子车道专用：为 True 时忽略 .env 的 PA_AGENT_FALLBACKS。
+    #: 影子必须只走免费池，绝不能因为 env 备用池而落到付费通道（2026-12-07 修）。
+    shadow_lane: bool = False
 
 
 AIProviderSettings.model_rebuild()
@@ -228,6 +231,19 @@ class AutoTradeSettings(BaseModel):
     #: 两格合计 -38.1R，是开启 Gate 3.5 之后剩下的主要亏损来源。
     #: 默认关闭，避免改变存量部署行为；只从 settings.json 读，不给环境变量通道。
     require_direction_consistency: bool = False
+    #: ATR 倍数止损（2026-12-09 A 案，默认 0 = 关闭，行为与旧版完全一致）。
+    #: >0 时把止损放宽到 max(模型止损距离, stop_atr_mult × ATR14)，并把 TP1/TP2
+    #: 按原 RR 同比外扩，使 RR 与 min_planned_rr 的判定不受影响。
+    #: 依据 ETH/SOL 1h 全量回放：现行止损中位仅 0.34-0.46×ATR，放到 1.0-1.5×ATR
+    #: 后期望由负转正；2.0×ATR 是样本内过拟合，不建议。
+    #: 与 min_confidence / min_planned_rr 同属硬风控，只从 settings.json 读。
+    stop_atr_mult: float = 0.0
+    #: ATR 止损硬上限：不超过该倍数 × ATR（0 = 不启用该上限）。
+    atr_stop_max_mult: float = 2.0
+    #: ATR 止损绝对上限：不超过该比例 × 入场价（0 = 不启用该上限）。
+    atr_stop_max_pct: float = 0.03
+    #: True = 放宽止损后按「旧距离/新距离」缩小本单名义，保持单笔风险金额不变。
+    atr_stop_risk_normalize: bool = True
 
     # ── 开仓后的保护单（止损 / TP1 / TP2）────────────────────────────────
     #: True = 开仓成交后立刻把止损与两个止盈价提交给交易所（条件单）。

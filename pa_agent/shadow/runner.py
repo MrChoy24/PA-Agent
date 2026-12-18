@@ -59,6 +59,52 @@ def _attempts(raw: dict[str, Any]) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
+@contextmanager
+def _capture_free_pool_calls() -> Iterator[list[dict[str, Any]]]:
+    """Record every free-pool candidate call made during one round.
+
+    The stage payloads normally carry fallback_attempts, but the spare-channel
+    success path returns before that meta reaches record.stage1_response — a
+    round can show calls=0 even though both stages really did call the pool
+    (2026-12-05 21:48: 116 s + 80 s of stage time, zero attempts). The recorder is
+    process-local, restores the module attribute on exit, and never changes what
+    the pool does.
+    """
+    from pa_agent.ai import sensenova_fallback
+
+    original = getattr(sensenova_fallback, "run_free_stage_fallback", None)
+    rows: list[dict[str, Any]] = []
+    if not callable(original):
+        yield rows
+        return
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        outcome = original(*args, **kwargs)
+        try:
+            for attempt in getattr(outcome, "attempts", None) or []:
+                rows.append(
+                    {
+                        "provider": getattr(attempt, "provider", ""),
+                        "model": getattr(attempt, "model", ""),
+                        "ok": getattr(attempt, "ok", None),
+                        "error": getattr(attempt, "error", ""),
+                        "latency_ms": round(
+                            float(getattr(attempt, "latency_ms", 0.0) or 0.0), 1
+                        ),
+                        "http_status": getattr(attempt, "http_status", None),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 - 指标采集失败不能影响本轮
+            logger.debug("影子免费池调用记录失败（忽略）：%s", exc)
+        return outcome
+
+    sensenova_fallback.run_free_stage_fallback = _wrapped
+    try:
+        yield rows
+    finally:
+        sensenova_fallback.run_free_stage_fallback = original
+
+
 def _status_of(attempt: dict[str, Any]) -> int | None:
     try:
         return int(attempt.get("http_status"))
@@ -127,6 +173,7 @@ def extract_metrics(
     frame: Any,
     cfg: ShadowConfig,
     round_ms: float,
+    observed: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Turn an AnalysisRecord into one JSONL row."""
     stage1_value = getattr(record, "stage1_response", None)
@@ -134,6 +181,10 @@ def extract_metrics(
     stage1_raw = _raw_dict(stage1_value)
     stage2_raw = _raw_dict(stage2_value)
     attempts = _attempts(stage1_raw) + _attempts(stage2_raw)
+    if observed:
+        # 进程内记录覆盖 stage payload：备用通道成功时 meta 会丢，
+        # 且校验重试的多次调用只保留最后一次 attempts。
+        attempts = [row for row in observed if isinstance(row, dict)]
 
     meta = getattr(record, "meta", None)
     stance = getattr(meta, "decision_stance", None) if meta is not None else None
@@ -262,14 +313,19 @@ def run_one_round(cfg: ShadowConfig | None = None, settings: Settings | None = N
     record: Any = None
     frame: Any = None
     error = ""
+    observed: list[dict[str, Any]] = []
 
     try:
-        with _open_frame(cfg) as opened:
-            frame = opened
-            if frame is None:
-                raise RuntimeError("行情不足：无法构造 K 线帧")
-            timer.start()
-            record = stack["orchestrator"].submit(frame, token, lambda _event: None)
+        with _capture_free_pool_calls() as captured:
+            observed = captured
+            with _open_frame(cfg) as opened:
+                frame = opened
+                if frame is None:
+                    raise RuntimeError("行情不足：无法构造 K 线帧")
+                timer.start()
+                record = stack["orchestrator"].submit(
+                    frame, token, lambda _event: None
+                )
     except Exception as exc:  # noqa: BLE001 - 单轮失败要落盘，不能吞掉整次调用
         error = f"{type(exc).__name__}: {exc}"
         logger.warning("影子轮次失败：%s", error)
@@ -286,10 +342,14 @@ def run_one_round(cfg: ShadowConfig | None = None, settings: Settings | None = N
                 "stage1_strict": None,
                 "stage2_strict": None,
                 "strict_detail": "",
-                "calls": 0,
-                "http_429": 0,
-                "models": [],
-                "providers": [],
+                "calls": len(observed),
+                "http_429": sum(1 for row in observed if _is_rate_limited(row)),
+                "models": sorted(
+                    {str(row.get("model") or "") for row in observed if row.get("model")}
+                ),
+                "providers": sorted(
+                    {str(row.get("provider") or "") for row in observed if row.get("provider")}
+                ),
                 "stage1_ms": 0.0,
                 "stage2_ms": 0.0,
                 "round_ms": round(round_ms, 1),
@@ -304,6 +364,7 @@ def run_one_round(cfg: ShadowConfig | None = None, settings: Settings | None = N
                 frame=frame,
                 cfg=cfg,
                 round_ms=round_ms,
+                observed=observed,
             )
             if error and not metrics.get("error"):
                 metrics["error"] = error
