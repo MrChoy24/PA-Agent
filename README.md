@@ -1,4 +1,4 @@
-# PA Agent — AI K线分析辅助工具（桌面端）
+# PA Agent — AI K线分析辅助自动交易工具（桌面端）
 
 [![CI](https://github.com/MrChoy24/PA-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/MrChoy24/PA-Agent/actions/workflows/ci.yml)
 
@@ -33,7 +33,7 @@
 | Python   | 3.11+                                                                    |
 | 数据源   | Binance 或 OKX **至少一个可访问**（公开行情接口，无需 API Key）           |
 | 网络     | 可访问交易所行情接口与所配置的 AI API（如 DeepSeek、PackyAPI 等）        |
-
+| 交易     | 可接入交易所API实现全自动下单                                           |
 ---
 
 ## 详细说明
